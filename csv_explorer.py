@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from io import StringIO, TextIOWrapper
 from itertools import islice
 from pathlib import Path
+from time import monotonic
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter.font import nametofont
 from typing import Optional
@@ -1303,6 +1304,7 @@ class SQLiteCatalog:
             self._db.set_authorizer(None)
         for name in sorted(needed):
             self._load(self.sources[name], progress)
+        progress("Executing SQLite statement", -1)
         self._db.set_authorizer(self._authorize(set(), readonly))
         try:
             return self._db.execute(sql, params)
@@ -1329,7 +1331,6 @@ class SQLiteCatalog:
                 return [col.name for col in ref.columns], data, more
         for statement in statements[:-1]:
             self._sql(statement, (), progress).close()
-        progress("Running SQLite query", -1)
         with_cursor = self._sql(statements[-1], params, progress)
         try:
             columns = [item[0] for item in with_cursor.description or ()]
@@ -1658,6 +1659,74 @@ class SqlInput(ttk.Frame):
         self.text.focus_set()
 
 
+def _update_progress_bar(bar, percent):
+    mode = "indeterminate" if percent < 0 else "determinate"
+    if bar.cget("mode") != mode:
+        bar.stop()
+        bar.configure(mode=mode)
+        if percent < 0:
+            bar.start(14)
+    if percent >= 0:
+        bar.configure(value=percent)
+
+
+class OperationProgress(ttk.Frame):
+    """Progress and elapsed time displayed beside the operation that started it."""
+
+    def __init__(self, parent, before):
+        super().__init__(parent, padding=(0, 4, 0, 8))
+        self.before = before
+        self.action = ""
+        self.title = tk.StringVar()
+        self.phase = tk.StringVar()
+        self.timer = tk.StringVar()
+        self.bar = ttk.Progressbar(self, length=124)
+        ttk.Label(self, textvariable=self.title, style="Section.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
+        ttk.Label(self, textvariable=self.timer, style="Muted.TLabel").grid(
+            row=0, column=1, sticky="e", padx=(8, 0)
+        )
+        self.phase_label = ttk.Label(self, textvariable=self.phase, style="Muted.TLabel")
+        self.phase_label.grid(row=1, column=0, sticky="w")
+        self.bar.grid(row=1, column=1, sticky="e", padx=(8, 0))
+        self.columnconfigure(0, weight=1)
+
+    def start(self, action):
+        self.action = action
+        self.title.set(action)
+        self.phase.set("")
+        self.timer.set("0.0 s elapsed")
+        self.phase_label.grid()
+        self.bar.grid()
+        self.pack(fill="x", before=self.before)
+        _update_progress_bar(self.bar, -1)
+
+    def report(self, phase, percent):
+        if not self.winfo_exists():
+            return
+        label = phase if phase != self.action else ""
+        if percent >= 0:
+            label = f"{label or self.action} ({percent}%)"
+        self.phase.set(label)
+        _update_progress_bar(self.bar, percent)
+
+    def tick(self, elapsed):
+        if self.winfo_exists():
+            self.timer.set(f"{elapsed:.1f} s elapsed")
+
+    def finish(self, elapsed, failed):
+        if not self.winfo_exists():
+            return
+        self.bar.stop()
+        self.bar.configure(mode="determinate", value=0)
+        self.bar.grid_remove()
+        self.phase_label.grid_remove()
+        self.title.set("Operation failed" if failed else "Complete")
+        self.phase.set("")
+        self.timer.set(f"{elapsed:.1f} s elapsed")
+
+
 class SqlTab(ttk.Frame):
     def __init__(self, app, source):
         super().__init__(app.tabs, padding=8)
@@ -1674,6 +1743,7 @@ class SqlTab(ttk.Frame):
         ttk.Label(toolbar, text="Ctrl+Enter", style="Muted.TLabel").pack(side="right")
         panels = ttk.Panedwindow(self, orient="vertical")
         panels.pack(fill="both", expand=True)
+        self.activity = OperationProgress(self, before=panels)
         self.editor = SqlInput(panels, app.sources, source)
         results_panel = ttk.Frame(panels)
         results_header = ttk.Frame(results_panel, padding=(0, 8, 0, 6))
@@ -1709,7 +1779,7 @@ class SqlTab(ttk.Frame):
                 f"where {ref.columns[key_column].name} = {key!r}?",
                 parent=self,
             ):
-                self.app.save(ref, key_column, key, values, self.status)
+                self.app.save(ref, key_column, key, values, self.status, activity=self.activity)
             return
 
         def done(result):
@@ -1718,13 +1788,14 @@ class SqlTab(ttk.Frame):
             self.status.set(f"{'First ' if more else ''}{len(rows):,} rows displayed")
 
         self.app.submit(
-            "Running query", lambda progress: self.app.catalog.query(sql, progress), done
+            "Running query", lambda progress: self.app.catalog.query(sql, progress), done,
+            activity=self.activity,
         )
 
     def export(self):
         sql = self.editor.statement()
         if sql:
-            self.app.export(sql, (), self.status)
+            self.app.export(sql, (), self.status, activity=self.activity)
 
 
 class DataTab(ttk.Frame):
@@ -1904,8 +1975,6 @@ class FieldDialog(simpledialog.Dialog):
 
 class QualityDialog:
     def __init__(self, app, ref):
-        if app.busy:
-            return
         self.app = app
         self.ref = ref
         self.last_query = None
@@ -1949,6 +2018,7 @@ class QualityDialog:
         export.pack(side="left", padx=4)
         self.result = ResultGrid(frame)
         self.result.pack(fill="both", expand=True, pady=8)
+        self.activity = OperationProgress(frame, before=self.result)
         self.status = tk.StringVar()
         ttk.Label(frame, textvariable=self.status).pack(anchor="w")
         self.mode.bind("<<ComboboxSelected>>", self._show_missing)
@@ -1958,11 +2028,13 @@ class QualityDialog:
 
     def run(self):
         if self.app.busy:
+            self.status.set("An operation is already in progress.")
             return
         table = quote_identifier(self.ref.name)
         key = quote_identifier(self.key_column.get())
         params = (self.key.get(),) if self.exact.get() else ()
         if self.mode.current() == 1:
+            activity_label = f"Checking duplicate keys in {self.key_column.get()}"
             filtered = f" AND {key} = ?" if params else ""
             sql = (
                 f"SELECT * FROM {table} WHERE {key} IN "
@@ -1970,8 +2042,8 @@ class QualityDialog:
                 f"GROUP BY {key} HAVING COUNT(*) > 1)"
             )
         else:
-            names = [quote_identifier(self.ref.columns[i].name)
-                     for i in self.columns.curselection()]
+            selection = self.columns.curselection()
+            names = [quote_identifier(self.ref.columns[i].name) for i in selection]
             clauses = []
             for col in names:
                 conditions = []
@@ -1986,6 +2058,11 @@ class QualityDialog:
             if not clauses:
                 self.status.set("Choose at least one column and missing value type.")
                 return
+            if len(selection) == 1:
+                column = self.ref.columns[selection[0]].name
+                activity_label = f"Checking {column} for missing values"
+            else:
+                activity_label = f"Checking {len(selection)} columns for missing values"
             join = " OR " if self.match.current() == 0 else " AND "
             filtered = f" AND {key} = ?" if params else ""
             if params and key not in names:
@@ -2000,11 +2077,17 @@ class QualityDialog:
             self.last_query = sql, params
             self.status.set(f"{'First ' if more else ''}{len(rows):,} matching records")
 
-        self.app.submit("Checking records", lambda p: self.app.catalog.query(sql, p, params), done)
+        self.status.set("")
+        self.app.submit(
+            activity_label, lambda p: self.app.catalog.query(sql, p, params), done,
+            activity=self.activity,
+        )
 
     def export(self):
         if self.last_query:
-            self.app.export(*self.last_query, self.status, parent=self.window)
+            self.app.export(
+                *self.last_query, self.status, parent=self.window, activity=self.activity
+            )
 
 
 class App:
@@ -2096,7 +2179,6 @@ class App:
         ttk.Label(footer, textvariable=self.status, style="Footer.TLabel").pack(side="left")
         ttk.Label(footer, text="SQLite  /  Local files", style="Footer.TLabel").pack(side="right")
         self.progress = ttk.Progressbar(footer, length=150)
-        self.progress.pack(side="right", padx=12)
         self.new_sql()
 
     def _browse_source(self, _event=None):
@@ -2113,40 +2195,53 @@ class App:
             if isinstance(tab, SqlTab) and str(tab) != selected:
                 tab.editor._hide()
 
-    def _set_progress(self, label, percent):
-        self.status.set(label)
-        mode = "indeterminate" if percent < 0 else "determinate"
-        if self.progress.cget("mode") != mode:
-            self.progress.stop()
-            self.progress.configure(mode=mode)
-            if mode == "indeterminate":
-                self.progress.start(14)
-        if percent >= 0:
-            self.progress.configure(value=percent)
-
-    def submit(self, label, work, done):
+    def submit(self, label, work, done, *, activity=None):
         if self.busy:
             return
         self.busy = True
-        self._set_progress(label, -1)
+        started = monotonic()
+        self.status.set(label)
+        if activity is None:
+            self.progress.pack(side="right", padx=12)
+            _update_progress_bar(self.progress, -1)
+        else:
+            activity.start(label)
         future = self.pool.submit(work, lambda name, percent: self.events.put((name, percent)))
 
         def poll():
+            finished = future.done()
             while not self.events.empty():
-                self._set_progress(*self.events.get_nowait())
-            if not future.done():
+                phase, percent = self.events.get_nowait()
+                if activity is None:
+                    self.status.set(phase)
+                    _update_progress_bar(self.progress, percent)
+                else:
+                    activity.report(phase, percent)
+            elapsed = monotonic() - started
+            if activity is not None:
+                activity.tick(elapsed)
+            if not finished:
                 self.root.after(50, poll)
                 return
             self.busy = False
-            self.progress.stop()
-            self.progress.configure(mode="determinate", value=0)
+            if activity is None:
+                self.progress.stop()
+                self.progress.configure(mode="determinate", value=0)
+                self.progress.pack_forget()
             self.status.set("Ready")
             try:
                 result = future.result()
             except Exception as error:
                 self.status.set("Operation failed")
-                messagebox.showerror("CSV Explorer", str(error), parent=self.root)
+                if activity is not None:
+                    activity.finish(elapsed, failed=True)
+                parent = self.root
+                if activity is not None and activity.winfo_exists():
+                    parent = activity.winfo_toplevel()
+                messagebox.showerror("CSV Explorer", str(error), parent=parent)
             else:
+                if activity is not None:
+                    activity.finish(elapsed, failed=False)
                 done(result)
 
         self.root.after(50, poll)
@@ -2239,25 +2334,28 @@ class App:
             self.sql_tabs.pop(tab.source.name)
         tab.destroy()
 
-    def save(self, ref, key_column, key, values, status):
+    def save(self, ref, key_column, key, values, status, *, activity=None):
         def done(changed):
             status.set(f"Saved one record in {ref.name}" if changed else "Values already match")
             if changed and ref.name in self.data_tabs:
                 self.data_tabs[ref.name].reset()
 
-        self.submit("Preparing CSV update", lambda p: self.catalog.update(
-            ref, key_column, key, values, p
-        ), done)
+        self.submit(
+            "Saving CSV update", lambda p: self.catalog.update(ref, key_column, key, values, p),
+            done, activity=activity,
+        )
 
-    def export(self, sql, params, status, parent=None):
+    def export(self, sql, params, status, parent=None, *, activity=None):
         if self.busy:
             return
         path = filedialog.asksaveasfilename(
             parent=parent or self.root, defaultextension=".csv", filetypes=[("CSV", "*.csv")]
         )
         if path:
-            self.submit("Exporting CSV", lambda p: self.catalog.export(sql, params, path, p),
-                        lambda count: status.set(f"Exported {count:,} rows"))
+            self.submit(
+                "Exporting CSV", lambda p: self.catalog.export(sql, params, path, p),
+                lambda count: status.set(f"Exported {count:,} rows"), activity=activity,
+            )
 
     def close(self):
         if self.busy:

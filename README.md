@@ -44,7 +44,8 @@ Tk, and SQLite for compatible Windows machines.
   `SELECT * FROM t1 LIMIT 100` ready to run. Use **Run query** or **Ctrl+Enter**.
   The editor supports selected SQL, line numbers, syntax highlighting, and
   suggestions. Use **Ctrl+Space** to open suggestions and **Enter** or **Tab**
-  to accept one.
+  to accept one. The SQL tab shows the current step and elapsed seconds while
+  a query runs.
 - Use **Export query CSV** to write the full output of one selected or entered
   `SELECT` statement to a separate file. The grid displays up to 1,000 query
   results and may show fewer for wide rows.
@@ -117,7 +118,8 @@ To export this example, select only the last `SELECT` and click
 - In a data tab, **NULL and duplicates** checks selected columns for SQL NULL,
   quoted empty text, or whitespace. **Duplicate keys** finds repeated non-NULL
   values. Enable **Exact key value** to limit either check to one key.
-  **Export all matches** writes the complete result to a separate CSV.
+  The check dialog shows loading progress and elapsed time. **Export all
+  matches** writes the complete result to a separate CSV.
 - **Update field** edits one field for an exact key. In SQL you can update
   multiple fields in the same record using quoted values or `NULL`.
   An exact key must match one record. Confirm the save to replace the source.
