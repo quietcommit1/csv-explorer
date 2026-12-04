@@ -33,7 +33,12 @@ Tk, and SQLite for compatible Windows machines.
 - **Open CSV** detects the separator and encoding. **File > Open with options**
   lets you choose a separator, including **Double pipe (||)**, override
   encoding detection, or open a headerless file. If both pipe formats fit the
-  sample, the app asks you which separator to use. Supported encodings include UTF-8, UTF-16 with a byte
+  sample, the app asks you which separator to use.
+  Enable **Last record is a trailer** when the exporter adds a footer such
+  as a record count. This excludes the final logical record from browsing,
+  row counts, SQL, and data-quality checks. An abbreviated final row labeled
+  `TRAILER` or `FOOTER` is detected automatically. Source edits preserve
+  the trailer as written. Supported encodings include UTF-8, UTF-16 with a byte
   order mark, and Windows-1252.
 - Select a file in **Open files** to show its data tab. The sidebar lists
   each file next to its SQL table name. The data tab reads pages directly

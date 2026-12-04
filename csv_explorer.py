@@ -16,6 +16,7 @@ import tempfile
 import tkinter as tk
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass
 from io import StringIO, TextIOWrapper
 from itertools import islice
@@ -219,6 +220,7 @@ class TableRef:
     encoding: str = "utf-8"
     quote: str = DEFAULT_QUOTE
     escape: str = DEFAULT_ESCAPE
+    has_trailer: bool = False
 
 
 _BOMS = {"utf-16-le": b"\xff\xfe", "utf-16-be": b"\xfe\xff", "utf-8-sig": b"\xef\xbb\xbf"}
@@ -289,6 +291,64 @@ def _replace_fields(
     return "".join((*parts, raw[copied_to:]))
 
 
+def _is_trailer_candidate(ref, fields):
+    if ref.has_trailer:
+        return True
+    first = fields[0]
+    return (
+        len(fields) != len(ref.columns) and first is not None
+        and first.strip().casefold() in ("trailer", "footer")
+    )
+
+
+def _with_trailer_flag(ref, records):
+    """Mark a candidate as metadata only after reaching the end of the file."""
+    pending = None
+    header = ref.has_header
+    blanks = None
+
+    def flush_blanks():
+        if blanks is not None:
+            with blanks:
+                blanks.seek(0)
+                for chunk in iter(lambda: blanks.read(65536), ""):
+                    yield 0, [], chunk, False
+
+    try:
+        for number, fields, raw in records:
+            if not fields and pending is not None:
+                if raw:
+                    if blanks is None:
+                        blanks = tempfile.SpooledTemporaryFile(
+                            max_size=65536, mode="w+t", encoding="utf-8", newline=""
+                        )
+                    blanks.write(raw)
+                continue
+            if pending is not None:
+                yield (*pending, False)
+                yield from flush_blanks()
+                pending, blanks = None, None
+            if fields and not header and _is_trailer_candidate(ref, fields):
+                pending = number, fields, raw
+            else:
+                yield number, fields, raw, False
+            if fields:
+                header = False
+        if pending is not None:
+            yield (*pending, True)
+            yield from flush_blanks()
+    finally:
+        if blanks is not None:
+            blanks.close()
+
+
+def _raw_records(handle, ref):
+    raw = []
+    for number, fields in enumerate(_reader(handle, raw, ref), 1):
+        yield number, fields, "".join(raw)
+        raw.clear()
+
+
 def stage_edit(
     ref: TableRef, key_column: int, key: str, changes: dict[int, str | None], progress: Progress
 ) -> Path | None:
@@ -319,14 +379,16 @@ def stage_edit(
                     raise ValueError("The source byte order mark changed.")
                 if bom:
                     dst.write("\ufeff")
-                with TextIOWrapper(binary, encoding=codec, newline="") as src:
-                    raw: list[str] = []
-                    reader = _reader(src, raw, ref)
+                with (
+                    TextIOWrapper(binary, encoding=codec, newline="") as src,
+                    closing(_with_trailer_flag(ref, _raw_records(src, ref))) as records,
+                ):
                     progress("Checking the key and writing a temporary copy", 0)
                     last_percent = 0
                     header = ref.has_header
-                    for number, fields in enumerate(reader, 1):
-                        if fields:
+                    for number, fields, original, trailer in records:
+                        updated = original
+                        if fields and not trailer:
                             if len(fields) != len(ref.columns):
                                 raise ValueError(
                                     f"Record {number:,} has {len(fields):,} fields. "
@@ -340,19 +402,15 @@ def stage_edit(
                                         "The key matches multiple records. Save canceled."
                                     )
                                 found = True
-                                original = "".join(raw)
                                 updated = _replace_fields(original, fields, changes, ref)
                                 if original != updated:
                                     if len(updated.encode("utf-8")) > _MAX_RECORD:
                                         raise ValueError(
                                             "The updated record exceeds the CSV record limit."
                                         )
-                                    raw[:] = [updated]
                                     changed = True
-                        for line in raw:
-                            dst.write(line)
-                        raw.clear()
-                        if number % 8192 == 0:
+                        dst.write(updated)
+                        if number and number % 8192 == 0:
                             percent = min(99, src.buffer.tell() * 100 // source_stat.st_size)
                             if percent > last_percent:
                                 last_percent = percent
@@ -1097,10 +1155,13 @@ def _rows(ref, progress=None, *, on_width_error=None):
     _unchanged(ref)
     expected = len(ref.columns)
     records = _records(ref, progress)
+    tagged = _with_trailer_flag(ref, ((number, fields, "") for number, fields in records))
     try:
         if ref.has_header:
-            next(records, None)
-        for position, fields in records:
+            next(tagged, None)
+        for position, fields, _, trailer in tagged:
+            if trailer:
+                continue
             if len(fields) != expected:
                 if on_width_error is None:
                     raise ValueError(
@@ -1110,6 +1171,7 @@ def _rows(ref, progress=None, *, on_width_error=None):
                 continue
             yield tuple(fields)
     finally:
+        tagged.close()
         records.close()
     _unchanged(ref)
 
@@ -1229,7 +1291,7 @@ class SQLiteCatalog:
 
     def open(
         self, path, progress, *, delimiter=None, encoding=None, has_header=True,
-        confirm_delimiter=False,
+        has_trailer=False, confirm_delimiter=False,
     ):
         path = os.path.realpath(path)
         version = fingerprint(os.stat(path))
@@ -1241,14 +1303,17 @@ class SQLiteCatalog:
             delimiter = detected.delimiter
             if detected.alternative and confirm_delimiter:
                 raise DelimiterChoice(
-                    {"delimiter": delimiter, "encoding": encoding, "has_header": has_header}
+                    {
+                        "delimiter": delimiter, "encoding": encoding, "has_header": has_header,
+                        "has_trailer": has_trailer,
+                    }
                 )
         if delimiter not in DEFAULT_DELIMITERS:
             raise ValueError("Choose a supported separator in Open with options.")
         for ref in self.sources.values():
             if (os.path.normcase(ref.source_path), ref.source_version, ref.delimiter,
-                ref.encoding, ref.has_header) == (
-                os.path.normcase(path), version, delimiter, encoding, has_header
+                ref.encoding, ref.has_header, ref.has_trailer) == (
+                os.path.normcase(path), version, delimiter, encoding, has_header, has_trailer
             ):
                 return ref
         while True:
@@ -1261,7 +1326,9 @@ class SQLiteCatalog:
             ).fetchone()
             if not taken:
                 break
-        ref = TableRef(name, path, [], version, has_header, delimiter, encoding)
+        ref = TableRef(
+            name, path, [], version, has_header, delimiter, encoding, has_trailer=has_trailer
+        )
         records = _records(ref)
         try:
             first = next(records, None)
@@ -1986,6 +2053,8 @@ class DataTab(ttk.Frame):
         title.pack(fill="x", before=toolbar)
         ttk.Label(title, text=Path(ref.source_path).name, style="Section.TLabel").pack(side="left")
         caption = f"{ref.name}  |  {len(ref.columns)} columns  |  {ref.encoding.upper()}"
+        if ref.has_trailer:
+            caption += "  |  Trailer excluded"
         ttk.Label(toolbar, text=caption, style="Muted.TLabel").pack(side="left")
         for label, action in (
             ("Update field", lambda: FieldDialog(app, self)),
@@ -2075,12 +2144,16 @@ class FormatDialog(simpledialog.Dialog):
         ttk.Checkbutton(frame, text="First row contains column names", variable=self.header).grid(
             row=2, column=0, columnspan=2, sticky="w"
         )
+        self.trailer = tk.BooleanVar(value=self.suggested.get("has_trailer", False))
+        ttk.Checkbutton(frame, text="Last record is a trailer", variable=self.trailer).grid(
+            row=3, column=0, columnspan=2, sticky="w"
+        )
         if self.suggested:
             ttk.Label(
                 frame,
                 text="A single pipe treats || as two separators with an empty field between them.",
                 wraplength=360,
-            ).grid(row=3, column=0, columnspan=2, pady=(5, 0), sticky="w")
+            ).grid(row=4, column=0, columnspan=2, pady=(5, 0), sticky="w")
         return self.separator
 
     def apply(self):
@@ -2088,6 +2161,7 @@ class FormatDialog(simpledialog.Dialog):
             "delimiter": self._separators[self.separator.current()],
             "encoding": self._encodings[self.encoding.current()],
             "has_header": self.header.get(),
+            "has_trailer": self.trailer.get(),
         }
 
 
