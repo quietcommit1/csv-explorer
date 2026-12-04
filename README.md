@@ -115,11 +115,11 @@ To export this example, select only the last `SELECT` and click
 
 ## Check data quality and save changes
 
-- In a data tab, **NULL and duplicates** checks selected columns for SQL NULL,
-  quoted empty text, or whitespace. **Duplicate keys** finds repeated non-NULL
-  values. Enable **Exact key value** to limit either check to one key.
-  The check dialog shows loading progress and elapsed time. **Export all
-  matches** writes the complete result to a separate CSV.
+- In a data tab, open **NULL and duplicates** and pick a check. For **Missing
+  values**, select one or more columns and choose SQL NULL, empty text, or
+  whitespace. For **Duplicate values**, select one column to find repeated
+  non-NULL values. The dialog shows elapsed time and can export all matches.
+  Use a SQL `WHERE` clause to filter for an exact value.
 - **Update field** edits one field for an exact key. In SQL you can update
   multiple fields in the same record using quoted values or `NULL`.
   An exact key must match one record. Confirm the save to replace the source.

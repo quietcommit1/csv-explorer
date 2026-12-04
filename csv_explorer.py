@@ -1978,116 +1978,189 @@ class QualityDialog:
         self.app = app
         self.ref = ref
         self.last_query = None
+        self.running = False
         self.window = tk.Toplevel(app.root)
         self.window.title("NULL and duplicates")
         self.window.geometry("920x620")
-        frame = ttk.Frame(self.window, padding=10)
+        frame = ttk.Frame(self.window, padding=12)
         frame.pack(fill="both", expand=True)
         toolbar = ttk.Frame(frame)
         toolbar.pack(fill="x")
-        self.mode = ttk.Combobox(toolbar, state="readonly",
-                                 values=("Missing values", "Duplicate keys"), width=15)
-        self.mode.current(0)
-        self.mode.pack(side="left", padx=4)
-        ttk.Label(toolbar, text="Key column").pack(side="left")
-        self.key_column = ttk.Combobox(toolbar, state="readonly", values=_key_order(ref))
-        self.key_column.current(0)
-        self.key_column.pack(side="left", padx=4)
-        self.exact = tk.BooleanVar()
-        ttk.Checkbutton(toolbar, text="Exact key value", variable=self.exact).pack(side="left")
-        self.key = ttk.Entry(toolbar)
-        self.key.pack(side="left", padx=4)
-        self.columns = tk.Listbox(frame, selectmode="extended", height=5, exportselection=False)
-        self.columns.pack(fill="x", pady=6)
+        self.mode = tk.StringVar(value="missing")
+        self.mode_buttons = []
+        for label, value in (("Missing values", "missing"), ("Duplicate values", "duplicates")):
+            button = ttk.Radiobutton(
+                toolbar, text=label, value=value, variable=self.mode, command=self._change_mode
+            )
+            button.pack(side="left", padx=(0, 14))
+            self.mode_buttons.append(button)
+
+        heading = ttk.Frame(frame)
+        heading.pack(fill="x", pady=(8, 0))
+        self.column_label = ttk.Label(
+            heading, text="Columns to check", style="Section.TLabel"
+        )
+        self.column_label.pack(side="left")
+        self.select_all = ttk.Button(heading, text="Select all columns", command=self._select_all)
+        self.select_all.pack(side="right")
+
+        column_frame = ttk.Frame(frame)
+        column_frame.pack(fill="x", pady=6)
+        self.columns = tk.Listbox(
+            column_frame, selectmode="extended", height=5, exportselection=False
+        )
+        scroll = ttk.Scrollbar(column_frame, command=self.columns.yview)
+        scroll.pack(side="right", fill="y")
+        self.columns.configure(yscrollcommand=scroll.set)
+        self.columns.pack(side="left", fill="both", expand=True)
         for col in ref.columns:
             self.columns.insert("end", col.name)
-        self.columns.selection_set(0, "end")
-        options = ttk.Frame(frame)
-        options.pack(fill="x")
+        self.columns.bind("<<ListboxSelect>>", self._selection_changed)
+
+        self.options = ttk.Frame(frame)
+        self.options.pack(fill="x", pady=(0, 6))
         self.null = tk.BooleanVar(value=True)
         self.empty = tk.BooleanVar()
         self.whitespace = tk.BooleanVar()
+        self.missing_controls = []
         for label, var in (("SQL NULL", self.null), ("Empty text", self.empty),
                            ("Whitespace", self.whitespace)):
-            ttk.Checkbutton(options, text=label, variable=var).pack(side="left")
-        self.match = ttk.Combobox(options, state="readonly", values=("ANY", "ALL"), width=5)
+            button = ttk.Checkbutton(
+                self.options, text=label, variable=var, command=self._clear_results
+            )
+            button.pack(side="left")
+            self.missing_controls.append(button)
+        self.match = ttk.Combobox(
+            self.options, state="disabled",
+            values=("Any selected column", "All selected columns"), width=20,
+        )
         self.match.current(0)
         self.match.pack(side="left", padx=6)
-        ttk.Button(options, text="Run check", command=self.run).pack(side="left", padx=4)
-        export = ttk.Button(options, text="Export all matches", command=self.export)
-        export.pack(side="left", padx=4)
+        self.match.bind("<<ComboboxSelected>>", self._selection_changed)
+
+        self.actions = ttk.Frame(frame)
+        self.actions.pack(fill="x")
+        self.run_button = ttk.Button(
+            self.actions, text="Find missing values", style="Primary.TButton", command=self.run
+        )
+        self.run_button.pack(side="left")
+        self.export_button = ttk.Button(
+            self.actions, text="Export all matches", command=self.export, state="disabled"
+        )
+        self.export_button.pack(side="left", padx=8)
         self.result = ResultGrid(frame)
         self.result.pack(fill="both", expand=True, pady=8)
         self.activity = OperationProgress(frame, before=self.result)
         self.status = tk.StringVar()
         ttk.Label(frame, textvariable=self.status).pack(anchor="w")
-        self.mode.bind("<<ComboboxSelected>>", self._show_missing)
 
-    def _show_missing(self, _event):
-        self.columns.configure(state="normal" if self.mode.current() == 0 else "disabled")
+    def _select_all(self):
+        self.columns.selection_set(0, "end")
+        self._selection_changed()
+
+    def _selection_changed(self, _event=None):
+        if self.running:
+            return
+        self._sync_match()
+        self._clear_results()
+
+    def _clear_results(self):
+        self.last_query = None
+        self.export_button.state(["disabled"])
+        self.result.set_rows([], [])
+        self.activity.pack_forget()
+        self.status.set("")
+
+    def _sync_match(self):
+        enabled = not self.running and len(self.columns.curselection()) > 1
+        self.match.configure(state="readonly" if enabled else "disabled")
+
+    def _change_mode(self):
+        duplicates = self.mode.get() == "duplicates"
+        if duplicates and len(self.columns.curselection()) > 1:
+            self.columns.selection_clear(0, "end")
+        self.columns.configure(selectmode="browse" if duplicates else "extended")
+        self.column_label.configure(text="Column to check" if duplicates else "Columns to check")
+        self.run_button.configure(text="Find duplicates" if duplicates else "Find missing values")
+        if duplicates:
+            self.options.pack_forget()
+            self.select_all.pack_forget()
+        else:
+            self.options.pack(fill="x", pady=(0, 6), before=self.actions)
+            self.select_all.pack(side="right")
+        self._selection_changed()
+
+    def _set_running(self, running):
+        if not self.window.winfo_exists():
+            return
+        self.running = running
+        self.columns.configure(state="disabled" if running else "normal")
+        controls = (*self.mode_buttons, *self.missing_controls, self.run_button, self.select_all)
+        for control in controls:
+            control.state(["disabled" if running else "!disabled"])
+        self.export_button.state(["disabled" if running or not self.last_query else "!disabled"])
+        self._sync_match()
 
     def run(self):
         if self.app.busy:
             self.status.set("An operation is already in progress.")
             return
+        selection = self.columns.curselection()
+        if not selection:
+            self.status.set("Select a column to check.")
+            return
         table = quote_identifier(self.ref.name)
-        key = quote_identifier(self.key_column.get())
-        params = (self.key.get(),) if self.exact.get() else ()
-        if self.mode.current() == 1:
-            activity_label = f"Checking duplicate keys in {self.key_column.get()}"
-            filtered = f" AND {key} = ?" if params else ""
+        columns = [self.ref.columns[i].name for i in selection]
+        names = [quote_identifier(name) for name in columns]
+        if self.mode.get() == "duplicates":
+            column = names[0]
+            activity_label = f"Checking {columns[0]} for duplicates"
             sql = (
-                f"SELECT * FROM {table} WHERE {key} IN "
-                f"(SELECT {key} FROM {table} WHERE {key} IS NOT NULL{filtered} "
-                f"GROUP BY {key} HAVING COUNT(*) > 1)"
+                f"SELECT * FROM {table} WHERE {column} IN "
+                f"(SELECT {column} FROM {table} WHERE {column} IS NOT NULL "
+                f"GROUP BY {column} HAVING COUNT(*) > 1)"
             )
         else:
-            selection = self.columns.curselection()
-            names = [quote_identifier(self.ref.columns[i].name) for i in selection]
-            clauses = []
-            for col in names:
-                conditions = []
-                if self.null.get():
-                    conditions.append(f"{col} IS NULL")
-                if self.empty.get():
-                    conditions.append(f"{col} = ''")
-                if self.whitespace.get():
-                    conditions.append(rf"{col} REGEXP '^\s+$'")
-                if conditions:
-                    clauses.append("(" + " OR ".join(conditions) + ")")
-            if not clauses:
-                self.status.set("Choose at least one column and missing value type.")
+            checks = [condition for enabled, condition in (
+                (self.null.get(), "{} IS NULL"),
+                (self.empty.get(), "{} = ''"),
+                (self.whitespace.get(), r"{} REGEXP '^\s+$'"),
+            ) if enabled]
+            if not checks:
+                self.status.set("Choose a missing value type to check.")
                 return
-            if len(selection) == 1:
-                column = self.ref.columns[selection[0]].name
-                activity_label = f"Checking {column} for missing values"
+            if len(columns) == 1:
+                activity_label = f"Checking {columns[0]} for missing values"
             else:
-                activity_label = f"Checking {len(selection)} columns for missing values"
+                activity_label = f"Checking {len(columns)} columns for missing values"
             join = " OR " if self.match.current() == 0 else " AND "
-            filtered = f" AND {key} = ?" if params else ""
-            if params and key not in names:
-                names.insert(0, key)
-            sql = f"SELECT {', '.join(names)} FROM {table} WHERE ({join.join(clauses)}){filtered}"
+            where = join.join(
+                "(" + " OR ".join(condition.format(col) for condition in checks) + ")"
+                for col in names
+            )
+            sql = f"SELECT {', '.join(names)} FROM {table} WHERE {where}"
 
         def done(result):
             if not self.window.winfo_exists():
                 return
-            columns, rows, more = result
-            self.result.set_rows(columns, rows)
-            self.last_query = sql, params
+            headings, rows, more = result
+            self.result.set_rows(headings, rows)
+            self.last_query = sql
             self.status.set(f"{'First ' if more else ''}{len(rows):,} matching records")
 
-        self.status.set("")
+        self._clear_results()
+        self._set_running(True)
         self.app.submit(
-            activity_label, lambda p: self.app.catalog.query(sql, p, params), done,
-            activity=self.activity,
+            activity_label, lambda p: self.app.catalog.query(sql, p), done,
+            activity=self.activity, finished=lambda: self._set_running(False),
         )
 
     def export(self):
-        if self.last_query:
-            self.app.export(
-                *self.last_query, self.status, parent=self.window, activity=self.activity
-            )
+        if self.last_query and self.app.export(
+            self.last_query, (), self.status, parent=self.window, activity=self.activity,
+            finished=lambda: self._set_running(False),
+        ):
+            self._set_running(True)
 
 
 class App:
@@ -2195,7 +2268,7 @@ class App:
             if isinstance(tab, SqlTab) and str(tab) != selected:
                 tab.editor._hide()
 
-    def submit(self, label, work, done, *, activity=None):
+    def submit(self, label, work, done, *, activity=None, finished=None):
         if self.busy:
             return
         self.busy = True
@@ -2209,7 +2282,7 @@ class App:
         future = self.pool.submit(work, lambda name, percent: self.events.put((name, percent)))
 
         def poll():
-            finished = future.done()
+            worker_done = future.done()
             while not self.events.empty():
                 phase, percent = self.events.get_nowait()
                 if activity is None:
@@ -2220,7 +2293,7 @@ class App:
             elapsed = monotonic() - started
             if activity is not None:
                 activity.tick(elapsed)
-            if not finished:
+            if not worker_done:
                 self.root.after(50, poll)
                 return
             self.busy = False
@@ -2243,6 +2316,9 @@ class App:
                 if activity is not None:
                     activity.finish(elapsed, failed=False)
                 done(result)
+            finally:
+                if finished is not None:
+                    finished()
 
         self.root.after(50, poll)
 
@@ -2345,17 +2421,20 @@ class App:
             done, activity=activity,
         )
 
-    def export(self, sql, params, status, parent=None, *, activity=None):
+    def export(self, sql, params, status, parent=None, *, activity=None, finished=None):
         if self.busy:
-            return
+            return False
         path = filedialog.asksaveasfilename(
             parent=parent or self.root, defaultextension=".csv", filetypes=[("CSV", "*.csv")]
         )
-        if path:
-            self.submit(
-                "Exporting CSV", lambda p: self.catalog.export(sql, params, path, p),
-                lambda count: status.set(f"Exported {count:,} rows"), activity=activity,
-            )
+        if not path:
+            return False
+        self.submit(
+            "Exporting CSV", lambda p: self.catalog.export(sql, params, path, p),
+            lambda count: status.set(f"Exported {count:,} rows"),
+            activity=activity, finished=finished,
+        )
+        return True
 
     def close(self):
         if self.busy:
