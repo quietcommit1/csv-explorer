@@ -1549,7 +1549,9 @@ class ResultGrid(ttk.Frame):
     def __init__(self, parent):
         super().__init__(parent)
         self.rows = []
-        self.tree = ttk.Treeview(self, show="headings", selectmode="browse")
+        self.columns = []
+        self.cell = None
+        self.tree = ttk.Treeview(self, show="headings", selectmode="extended")
         self.tree.tag_configure("alternate", background="#f4f7fc")
         ybar = ttk.Scrollbar(self, command=self.tree.yview)
         xbar = ttk.Scrollbar(self, orient="horizontal", command=self.tree.xview)
@@ -1559,8 +1561,90 @@ class ResultGrid(ttk.Frame):
         xbar.grid(row=1, column=0, sticky="ew")
         self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=1)
+        self.menu = tk.Menu(self.tree, tearoff=False)
+        self.menu.add_command(label="Copy cell", command=self._copy_cell)
+        self.menu.add_command(label="Copy selected rows", command=self._copy_rows)
+        self.menu.add_command(
+            label="Copy rows with headers", command=lambda: self._copy_rows(headers=True)
+        )
+        self.tree.bind("<Button-1>", self._remember_cell)
+        self.tree.bind("<Button-3>", self._context_menu)
+        self.tree.bind("<Shift-F10>", self._keyboard_menu)
+        self.tree.bind("<<Copy>>", self._copy_active)
+        self.tree.bind("<Control-c>", self._copy_active)
+        self.tree.bind("<Control-a>", self._select_all)
+        if sys.platform == "darwin":
+            self.tree.bind("<Command-c>", self._copy_active)
+            self.tree.bind("<Command-a>", self._select_all)
+
+    def _remember_cell(self, event):
+        self.cell = None
+        if self.tree.identify_region(event.x, event.y) == "cell":
+            row = self.tree.identify_row(event.y)
+            column = self.tree.identify_column(event.x)
+            if row and column:
+                self.cell = row, int(column[1:]) - 1
+
+    def _context_menu(self, event):
+        self._remember_cell(event)
+        if self.cell:
+            row, _ = self.cell
+            if row not in self.tree.selection():
+                self.tree.selection_set(row)
+            self.tree.focus(row)
+            self.tree.focus_set()
+        return self._show_menu(event.x_root, event.y_root)
+
+    def _keyboard_menu(self, _event):
+        return self._show_menu(self.tree.winfo_rootx() + 20, self.tree.winfo_rooty() + 20)
+
+    def _show_menu(self, x, y):
+        if not self.tree.selection():
+            return "break"
+        cell_allowed = bool(self.cell and self.cell[0] in self.tree.selection())
+        self.menu.entryconfigure(0, state="normal" if cell_allowed else "disabled")
+        try:
+            self.menu.tk_popup(x, y)
+        finally:
+            self.menu.grab_release()
+        return "break"
+
+    def _select_all(self, _event):
+        self.tree.selection_set(self.tree.get_children())
+        return "break"
+
+    def _copy_active(self, _event):
+        selected = self.tree.selection()
+        if len(selected) == 1 and self.cell and self.cell[0] == selected[0]:
+            self._copy_cell()
+        else:
+            self._copy_rows()
+        return "break"
+
+    def _copy_cell(self):
+        if self.cell and self.cell[0] in self.tree.selection():
+            row, column = self.cell
+            value = self.rows[int(row)][column]
+            self._copy_text("" if value is None else str(value))
+
+    def _copy_rows(self, *, headers=False):
+        selected = sorted(map(int, self.tree.selection()))
+        if not selected:
+            return
+        buffer = StringIO(newline="")
+        writer = csv.writer(buffer, dialect="excel-tab")
+        if headers:
+            writer.writerow(self.columns)
+        writer.writerows(self.rows[index] for index in selected)
+        self._copy_text(buffer.getvalue().removesuffix("\r\n"))
+
+    def _copy_text(self, text):
+        self.clipboard_clear()
+        self.clipboard_append(text)
 
     def set_rows(self, columns, rows):
+        self.cell = None
+        self.columns = columns
         self.rows = rows
         self.tree.delete(*self.tree.get_children())
         ids = [f"c{i}" for i in range(len(columns))]
@@ -2033,7 +2117,7 @@ class FieldDialog(simpledialog.Dialog):
         )):
             ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", padx=4, pady=4)
             control.grid(row=row, column=1, sticky="ew", padx=4, pady=4)
-        if self.selected:
+        if len(self.selected) == 1:
             key = self.rows[int(self.selected[0])][names.index(self.key_column.get())]
             if key and "\r" not in key and "\n" not in key:
                 self.key.insert(0, key)
