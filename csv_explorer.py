@@ -351,14 +351,37 @@ def _raw_records(handle, ref):
         raw.clear()
 
 
+@dataclass(frozen=True)
+class SelectedRecord:
+    number: int
+    source_version: tuple[int, ...]
+    values: tuple[str | None, ...]
+
+
+def _matches_selected_row(selected, number, fields):
+    if number != selected.number:
+        return False
+    if tuple(value or "" for value in fields) != tuple(value or "" for value in selected.values):
+        raise ValueError("The selected row changed. Reopen the file.")
+    return True
+
+
 def stage_edit(
-    ref: TableRef, key_column: int, key: str, changes: dict[int, str | None], progress: Progress
+    ref: TableRef,
+    key_column: int | None,
+    key: str | None,
+    changes: dict[int, str | None],
+    progress: Progress,
+    *,
+    selected: SelectedRecord | None = None,
 ) -> Path | None:
     """Return a completed sibling file, or None if the matching field already has the value."""
     if not supports_edit(ref):
         raise ValueError("This encoding or delimiter is unsupported for in-place editing.")
-    if not key:
+    if selected is None and (key_column is None or not key):
         raise ValueError("Enter a nonempty key.")
+    if selected is not None and selected.source_version != ref.source_version:
+        raise ValueError("The selected row is out of date. Select the cell again.")
     source_path = Path(ref.source_path)
     source_stat = source_path.stat()
     if fingerprint(source_stat) != ref.source_version:
@@ -385,9 +408,12 @@ def stage_edit(
                     TextIOWrapper(binary, encoding=codec, newline="") as src,
                     closing(_with_trailer_flag(ref, _raw_records(src, ref))) as records,
                 ):
-                    progress("Checking the key and writing a temporary copy", 0)
+                    operation = "selected row" if selected is not None else "key"
+                    phase = f"Checking the {operation} and writing a temporary copy"
+                    progress(phase, 0)
                     last_percent = 0
                     header = ref.has_header
+                    data_row = 0
                     for number, fields, original, trailer in records:
                         updated = original
                         if fields and not trailer:
@@ -398,26 +424,35 @@ def stage_edit(
                                 )
                             if header:
                                 header = False
-                            elif fields[key_column] == key:
-                                if found:
-                                    raise ValueError(
-                                        "The key matches multiple records. Save canceled."
-                                    )
-                                found = True
-                                updated = _replace_fields(original, fields, changes, ref)
-                                if original != updated:
-                                    if len(updated.encode("utf-8")) > _MAX_RECORD:
+                            else:
+                                data_row += 1
+                                matches = (
+                                    _matches_selected_row(selected, data_row, fields)
+                                    if selected is not None else fields[key_column] == key
+                                )
+                                if matches:
+                                    if found:
                                         raise ValueError(
-                                            "The updated record exceeds the CSV record limit."
+                                            "This key matches multiple records. Select a cell in "
+                                            "the Data Viewer to update one row."
                                         )
-                                    changed = True
+                                    found = True
+                                    updated = _replace_fields(original, fields, changes, ref)
+                                    if updated != original:
+                                        if len(updated.encode("utf-8")) > _MAX_RECORD:
+                                            raise ValueError(
+                                                "The updated record exceeds the CSV record limit."
+                                            )
+                                        changed = True
                         dst.write(updated)
                         if number and number % 8192 == 0:
                             percent = min(99, src.buffer.tell() * 100 // source_stat.st_size)
                             if percent > last_percent:
                                 last_percent = percent
-                                progress("Checking the key and writing a temporary copy", percent)
+                                progress(phase, percent)
                     if not found:
+                        if selected is not None:
+                            raise ValueError("The selected row no longer exists. Reopen the file.")
                         raise ValueError("No record matches that exact key.")
             if changed:
                 dst.flush()
@@ -1451,8 +1486,8 @@ class SQLiteCatalog:
         self._load(ref, progress)
         return self._loaded[ref.name]
 
-    def update(self, ref, key_column, key, changes, progress):
-        stage = stage_edit(ref, key_column, key, changes, progress)
+    def update(self, ref, key_column, key, changes, progress, *, selected=None):
+        stage = stage_edit(ref, key_column, key, changes, progress, selected=selected)
         if stage is None:
             return False
         try:
@@ -2297,6 +2332,7 @@ class DataTab(ttk.Frame):
         self.app = app
         self.ref = ref
         self.offset = 0
+        self.page_version = ref.source_version
         self.history = []
         self.more = False
         self.total = tk.StringVar(value="")
@@ -2349,19 +2385,30 @@ class DataTab(ttk.Frame):
         if self.history:
             self.load(self.history[-1], self.history[:-1])
 
-    def load(self, offset, history):
+    def load(self, offset, history, *, selected_cell=None):
         size = int(self.size.get())
 
+        def read(_):
+            version = self.ref.source_version
+            return self.app.catalog.page(self.ref, offset, size), version
+
         def done(result):
-            rows, self.more = result
+            (rows, self.more), self.page_version = result
             self.offset, self.history = offset, history
             self.grid_view.set_rows([c.name for c in self.ref.columns], rows)
-            self.info.set(f"Page {len(history) + 1:,}  |  {len(rows):,} displayed")
+            summary = f"Page {len(history) + 1:,}  |  {len(rows):,} displayed"
+            if selected_cell is not None:
+                row, column = selected_cell
+                if 0 <= row < len(rows):
+                    self.grid_view._select_cell(str(row), column)
+                    self.grid_view.tree.see(str(row))
+                    self.grid_view._scroll_to_column(column)
+                    summary += f"  |  Saved data row {offset + row + 1:,}"
+            self.info.set(summary)
             self.next_btn.state(["!disabled"] if self.more else ["disabled"])
             self.prev_btn.state(["!disabled"] if history else ["disabled"])
 
-        self.app.submit("Reading CSV page", lambda _: self.app.catalog.page(self.ref, offset, size),
-                        done)
+        self.app.submit("Reading CSV page", read, done)
 
 
 def _key_order(ref):
@@ -2423,36 +2470,68 @@ class FieldDialog(simpledialog.Dialog):
         if app.busy:
             return
         self.ref = tab.ref
-        self.selected = tab.grid_view._selected_rows()
+        selected_rows = tab.grid_view._selected_rows()
+        if len(selected_rows) > 1:
+            messagebox.showinfo(
+                "Update field", "Select one cell or one row to edit.", parent=app.root
+            )
+            return
+        self.selected = None
+        if selected_rows:
+            row = selected_rows[0]
+            self.selected = SelectedRecord(
+                tab.offset + row + 1, tab.page_version, tuple(tab.grid_view.rows[row])
+            )
         self.selected_column = tab.grid_view.cell[1] if tab.grid_view.cell else None
-        self.rows = tab.grid_view.rows
         super().__init__(app.root, "Update one field")
         if self.result is not None:
             key_column, key, column, value = self.result
-            app.save(self.ref, key_column, key, {column: value}, app.status)
+            app.save(
+                self.ref, key_column, key, {column: value}, app.status, selected=self.selected
+            )
 
     def body(self, frame):
         names = [col.name for col in self.ref.columns]
-        self.key_column = ttk.Combobox(frame, state="readonly", values=_key_order(self.ref))
-        self.key_column.current(0)
-        self.key = ttk.Entry(frame)
         self.column = ttk.Combobox(frame, state="readonly", values=names)
         self.column.current(self.selected_column or 0)
         self.value = tk.Text(frame, height=4, width=38)
-        for row, (label, control) in enumerate((
-            ("Key column", self.key_column), ("Exact key", self.key), ("Field", self.column),
-            ("New value", self.value),
-        )):
+        controls = []
+        focus = self.value
+        if self.selected is None:
+            self.key_column = ttk.Combobox(frame, state="readonly", values=_key_order(self.ref))
+            self.key_column.current(0)
+            self.key = ttk.Entry(frame)
+            controls.extend((("Key column", self.key_column), ("Exact key", self.key)))
+            focus = self.key
+        else:
+            preferred = _key_order(self.ref)[:2]
+            identifiers = []
+            for name in preferred:
+                value = self.selected.values[names.index(name)]
+                if value:
+                    identifiers.append(f"{name} {' '.join(value.split())[:48]}")
+            summary = " | ".join([f"Data row {self.selected.number:,}", *identifiers])
+            ttk.Label(frame, text=summary, wraplength=440).grid(
+                row=0, columnspan=2, sticky="w", padx=4, pady=4
+            )
+            self.column.bind("<<ComboboxSelected>>", self._current_value)
+            self._current_value()
+        controls.extend((("Field", self.column), ("New value", self.value)))
+        for row, (label, control) in enumerate(controls, 1):
             ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", padx=4, pady=4)
             control.grid(row=row, column=1, sticky="ew", padx=4, pady=4)
-        if len(self.selected) == 1:
-            key = self.rows[self.selected[0]][names.index(self.key_column.get())]
-            if key and "\r" not in key and "\n" not in key:
-                self.key.insert(0, key)
-        ttk.Label(frame, text="Saving requires exactly one matching record.").grid(
-            row=4, columnspan=2, pady=4
-        )
-        return self.key
+        if self.selected is None:
+            ttk.Label(frame, text="Saving requires exactly one matching record.").grid(
+                row=len(controls) + 1, columnspan=2, pady=4
+            )
+        return focus
+
+    def _current_value(self, _event=None):
+        value = self.selected.values[self.column.current()]
+        self.value.delete("1.0", "end")
+        if value is not None:
+            self.value.insert("1.0", value)
+        self.value.edit_modified(False)
 
     def buttonbox(self):
         buttons = ttk.Frame(self)
@@ -2461,17 +2540,22 @@ class FieldDialog(simpledialog.Dialog):
         buttons.pack(pady=5)
 
     def validate(self):
-        if self.key.get():
+        if self.selected is not None or self.key.get():
             return True
         messagebox.showerror("Update field", "Enter an exact key value.", parent=self)
         return False
 
     def apply(self):
-        names = [col.name for col in self.ref.columns]
-        self.result = (
-            names.index(self.key_column.get()), self.key.get(), self.column.current(),
-            self.value.get("1.0", "end-1c"),
-        )
+        column = self.column.current()
+        value = self.value.get("1.0", "end-1c")
+        if self.selected is not None:
+            previous = self.selected.values[column]
+            if previous == value or not self.value.edit_modified():
+                return
+            self.result = None, None, column, value
+        else:
+            names = [col.name for col in self.ref.columns]
+            self.result = names.index(self.key_column.get()), self.key.get(), column, value
 
 
 class QualityDialog:
@@ -2933,14 +3017,27 @@ class App:
             self.sql_tabs.pop(tab.source.name)
         tab.destroy()
 
-    def save(self, ref, key_column, key, values, status, *, activity=None):
+    def save(self, ref, key_column, key, values, status, *, activity=None, selected=None):
         def done(changed):
-            status.set(f"Saved one record in {ref.name}" if changed else "Values already match")
-            if changed and ref.name in self.data_tabs:
-                self.data_tabs[ref.name].reset()
+            if not changed:
+                status.set("Values already match")
+                return
+            if selected:
+                status.set(f"Saved data row {selected.number:,}")
+            else:
+                status.set(f"Saved a row in {ref.name}")
+            tab = self.data_tabs.get(ref.name)
+            if tab is not None:
+                if selected is not None:
+                    cell = selected.number - tab.offset - 1, next(iter(values))
+                    tab.load(tab.offset, tab.history, selected_cell=cell)
+                else:
+                    tab.reset()
 
         self.submit(
-            "Saving CSV update", lambda p: self.catalog.update(ref, key_column, key, values, p),
+            "Saving CSV update", lambda p: self.catalog.update(
+                ref, key_column, key, values, p, selected=selected
+            ),
             done, activity=activity,
         )
 

@@ -136,8 +136,11 @@ To export this example, select only the last `SELECT` and click
   export include matches from correctly shaped records. Record numbers count
   the header and treat quoted multiline records as one record. SQL queries
   and saves require a consistent field count.
-- **Update field** edits one field for an exact key. In SQL you can update
-  multiple fields in the same record using quoted values or `NULL`.
+- Select a cell in the Data Viewer and click **Update field** to change the
+  selected record, even if other records have the same employee ID. The
+  dialog starts with the selected column and current value. With no cell or
+  row selected, **Update field** can find a record by an exact key.
+- In SQL you can update multiple fields in the same record using quoted values or `NULL`.
   An exact key must match one record. Confirm the save to replace the source.
 
 ```sql
