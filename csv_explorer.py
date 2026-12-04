@@ -108,6 +108,8 @@ def detect_encoding(path: str, user_override: Optional[str] = None) -> EncodingR
 
 
 def _count_outside_quotes(line: str, delim: str, quote: str) -> int:
+    if quote not in line:
+        return line.count(delim)
     count = 0
     in_quote = False
     i = 0
@@ -1066,6 +1068,10 @@ def _double_pipe_records(lines, quote):
         if line in ("\r", "\n", "\r\n"):
             yield []
             continue
+        if quote not in line:
+            fields = line.rstrip("\r\n").split("||")
+            yield [value if value != "" else None for value in fields] if "" in fields else fields
+            continue
         fields = []
         start = 0
         while True:
@@ -1272,6 +1278,29 @@ class DelimiterChoice(Exception):
         self.options = options
 
 
+@dataclass(frozen=True)
+class PreparedSource:
+    rows: int
+    index_column: str | None
+
+
+def _preferred_index(columns):
+    priorities = ("employeeid", "rollnumber", "rollno", "workerid", "id")
+    candidates = {}
+    for col in columns:
+        normalized = re.sub(r"[^a-z0-9]", "", col.name.lower())
+        is_id = re.search(r"(?:^|[^a-z0-9])(?:id|wid)$", col.name, re.I)
+        if normalized in priorities or is_id or col.name.endswith(("Id", "ID")):
+            candidates.setdefault(normalized, col.name)
+    return next((candidates[key] for key in priorities if key in candidates),
+                next(iter(candidates.values()), None))
+
+
+def _source_order(ref):
+    names = {column.name.lower() for column in ref.columns}
+    return next((name for name in ("rowid", "_rowid_", "oid") if name not in names), None)
+
+
 class SQLiteCatalog:
     def __init__(self):
         self._temp = tempfile.TemporaryDirectory(prefix="csv-explorer-")
@@ -1286,7 +1315,7 @@ class SQLiteCatalog:
             ), deterministic=True
         )
         self.sources = {}
-        self._loaded = set()
+        self._loaded: dict[str, PreparedSource] = {}
         self._counter = 0
 
     def open(
@@ -1355,15 +1384,72 @@ class SQLiteCatalog:
             name = "t" + name.removeprefix("csv_tbl_")
         return self.sources.get(name)
 
+    def _page_rows(self, ref, offset, limit):
+        order = _source_order(ref) if ref.name in self._loaded else None
+        if order:
+            _unchanged(ref)
+            cursor = self._db.execute(
+                f"SELECT * FROM {ref.name} ORDER BY {order} LIMIT ? OFFSET ?", (limit, offset)
+            )
+            try:
+                yield from cursor
+            finally:
+                cursor.close()
+        else:
+            rows = _rows(ref)
+            try:
+                yield from islice(rows, offset, offset + limit)
+            finally:
+                rows.close()
+
     def page(self, ref, offset, limit):
-        rows = _rows(ref)
+        rows = self._page_rows(ref, offset, limit + 1)
         try:
-            return _bounded_rows(islice(rows, offset, offset + limit + 1), limit)
+            return _bounded_rows(rows, limit)
         finally:
             rows.close()
 
     def count(self, ref, progress):
+        if prepared := self._loaded.get(ref.name):
+            _unchanged(ref)
+            return prepared.rows
         return sum(1 for _ in _rows(ref, progress))
+
+    def preview_missing(self, ref, check, progress):
+        order = _source_order(ref) if ref.name in self._loaded else None
+        if not order:
+            return preview_missing(ref, check, progress)
+        _unchanged(ref)
+        names = [ref.columns[index].name for index in check.indices]
+        columns = list(map(quote_identifier, names))
+        tests = [expression for use, expression in (
+            (check.include_null, "{} IS NULL"),
+            (check.include_empty, "{} = ''"),
+            (check.include_whitespace, r"{} REGEXP '^\s+$'"),
+        ) if use]
+        if not tests:
+            return names, [], False, MissingScan()
+        join = " AND " if check.match_all else " OR "
+        condition = join.join(
+            "(" + " OR ".join(test.format(col) for test in tests) + ")" for col in columns
+        )
+        progress("Checking prepared SQLite data", -1)
+        scan = MissingScan(matches=self._db.execute(
+            f"SELECT COUNT(*) FROM {ref.name} WHERE {condition}"
+        ).fetchone()[0])
+        cursor = self._db.execute(
+            f"SELECT {', '.join(columns)} FROM {ref.name} WHERE {condition} "
+            f"ORDER BY {order} LIMIT ?", (PREVIEW_LIMIT + 1,)
+        )
+        try:
+            rows, more = fetch_preview(cursor, PREVIEW_LIMIT)
+            return names, rows, more, scan
+        finally:
+            cursor.close()
+
+    def prepare(self, ref, progress):
+        self._load(ref, progress)
+        return self._loaded[ref.name]
 
     def update(self, ref, key_column, key, changes, progress):
         stage = stage_edit(ref, key_column, key, changes, progress)
@@ -1374,7 +1460,7 @@ class SQLiteCatalog:
             progress("Replacing the source file", -1)
             os.replace(stage, ref.source_path)
             ref.source_version = fingerprint(os.stat(ref.source_path))
-            self._loaded.discard(ref.name)
+            self._loaded.pop(ref.name, None)
         finally:
             stage.unlink(missing_ok=True)
         return True
@@ -1384,17 +1470,28 @@ class SQLiteCatalog:
         if ref.name in self._loaded:
             return
         columns = ", ".join("?" for _ in ref.columns)
-        self._db.execute(f"DELETE FROM {ref.name}")
+        index_column = _preferred_index(ref.columns)
+        index_name = f"_csv_index_{ref.name}"
         progress(f"Preparing {ref.name} for SQL", 0)
         self._db.execute("BEGIN")
         try:
-            self._db.executemany(f"INSERT INTO {ref.name} VALUES ({columns})", _rows(ref, progress))
+            self._db.execute(f"DROP INDEX IF EXISTS {index_name}")
+            self._db.execute(f"DELETE FROM {ref.name}")
+            with closing(self._db.executemany(
+                f"INSERT INTO {ref.name} VALUES ({columns})", _rows(ref, progress)
+            )) as cursor:
+                count = cursor.rowcount
+            if index_column is not None:
+                progress(f"Indexing {ref.name}.{index_column}", -1)
+                self._db.execute(
+                    f"CREATE INDEX {index_name} ON {ref.name} ({quote_identifier(index_column)})"
+                )
             self._db.execute("COMMIT")
         except BaseException:
             if self._db.in_transaction:
                 self._db.execute("ROLLBACK")
             raise
-        self._loaded.add(ref.name)
+        self._loaded[ref.name] = PreparedSource(count, index_column)
 
     def _authorize(self, needed, readonly=False):
         writes = {
@@ -1413,7 +1510,11 @@ class SQLiteCatalog:
             protected = (action in writes and self.find_source(first or "")) or (
                 action == sqlite3.SQLITE_ALTER_TABLE and self.find_source(second or "")
             )
-            if protected or action in (
+            reserved_index = (
+                action in (sqlite3.SQLITE_CREATE_INDEX, sqlite3.SQLITE_DROP_INDEX)
+                and (first or "").lower().startswith("_csv_index_")
+            )
+            if protected or reserved_index or action in (
                 sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH,
                 sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT,
             ):
@@ -1461,9 +1562,9 @@ class SQLiteCatalog:
             if preview and (ref := self.find_source(preview[1])):
                 limit = min(int(preview[2]), PREVIEW_LIMIT + 1)
                 progress(f"Reading {ref.name} preview", -1)
-                rows = _rows(ref)
+                rows = self._page_rows(ref, 0, limit)
                 try:
-                    data, more = _bounded_rows(islice(rows, limit), PREVIEW_LIMIT)
+                    data, more = _bounded_rows(rows, PREVIEW_LIMIT)
                 finally:
                     rows.close()
                 return [col.name for col in ref.columns], data, more
@@ -1977,7 +2078,9 @@ class SqlTab(ttk.Frame):
         ttk.Button(toolbar, text="Run query", style="Primary.TButton", command=self.run).pack(
             side="left"
         )
-        ttk.Button(toolbar, text="Export query CSV", command=self.export).pack(side="left", padx=8)
+        if source:
+            ttk.Button(toolbar, text="Prepare SQL", command=self.prepare).pack(side="left", padx=8)
+        ttk.Button(toolbar, text="Export query CSV", command=self.export).pack(side="left", padx=4)
         caption = f"{source.name}  |  {Path(source.source_path).name}" if source else "SQLite SQL"
         ttk.Label(toolbar, text=caption, style="Muted.TLabel").pack(side="left", padx=8)
         ttk.Label(toolbar, text="Ctrl+Enter", style="Muted.TLabel").pack(side="right")
@@ -1996,6 +2099,18 @@ class SqlTab(ttk.Frame):
         panels.add(self.editor, weight=1)
         panels.add(results_panel, weight=2)
         self.editor.text.bind("<Control-Return>", self._run_key)
+
+    def prepare(self):
+        def done(prepared):
+            text = f"{prepared.rows:,} rows ready for SQL"
+            if prepared.index_column is not None:
+                text += f" | indexed {prepared.index_column}"
+            self.status.set(text)
+
+        self.app.submit(
+            "Preparing data for SQL", lambda p: self.app.catalog.prepare(self.source, p),
+            done, activity=self.activity,
+        )
 
     def _run_key(self, _event):
         self.run()
@@ -2388,7 +2503,7 @@ class QualityDialog:
             check = MissingCheck(selection, *checks, match_all=self.match.current() == 1)
 
             def work(progress):
-                return preview_missing(self.ref, check, progress)
+                return self.app.catalog.preview_missing(self.ref, check, progress)
 
             def export(destination, progress):
                 return self.app.catalog.export_missing(self.ref, check, destination, progress)

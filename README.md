@@ -151,12 +151,18 @@ endings. The source remains in place if a key is missing or duplicated.
 
 ## Storage and large files
 
-The grid and the default SQL preview read records directly from the CSV. A
-query that needs the full source imports it into a temporary SQLite database
-on disk. The session reuses the copy until the source is updated. Large queries
-and exports may need additional temporary disk space. In-place CSV edits need
-enough free space on the source drive for a rewritten copy. The SQLite edition
-has a different performance profile from the main branch.
+The grid and the default SQL preview read records directly from the CSV.
+Use **Prepare SQL** in the file's SQL tab to build a temporary SQLite copy
+when you're ready for larger queries. A query that needs the full source
+also prepares it automatically. Preparation adds an index on one detected
+ID column, prioritizing `Employee_ID`, roll numbers, worker IDs, and
+`ID`. Exact lookups and joins on that column can use the index.
+
+The app reuses the prepared copy for the rest of the session, including data
+pages, row counts, and missing-value checks. Closing the app discards that
+copy. The first preparation and large sorts or joins can require significant
+temporary disk space. In-place CSV edits need enough free space on the source
+drive for a rewritten copy.
 
 ## License
 
