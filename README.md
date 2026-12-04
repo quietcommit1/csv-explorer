@@ -14,37 +14,25 @@ are read as text.
 
 ## Run from source
 
-Use Python 3.10 or newer. The two direct runtime dependencies are
-`PySide6-Essentials` for the desktop UI and `duckdb` for CSV and SQL queries.
+This branch contains the entire app in `csv_explorer.py`, including the
+window icon. From the repo folder, use Python 3.10 or newer.
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-cd src
-..\.venv\Scripts\python.exe -m csv_explorer.app
-```
-
-On macOS and Linux, run the following from the repo folder.
-
-```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-cd src
-../.venv/bin/python -m csv_explorer.app
+python -m pip install -r requirements.txt
+python csv_explorer.py
 ```
 
 ## Build the Windows executable
 
-Run the following from the repo folder on a Windows laptop with Python installed.
+Run these commands from the repo folder on Windows.
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-build.txt
-.\.venv\Scripts\python.exe build_exe.py
+python -m pip install -r requirements.txt -r requirements-build.txt
+python csv_explorer.py --build-exe
 ```
 
-The build writes `dist/windows/CSV Explorer.exe`. Copy the executable to another
-compatible Windows laptop to run it.
+The output is `dist/windows/CSV Explorer.exe`. You can copy that file to a
+compatible Windows laptop and run it without installing Python there.
 
 ## Open and inspect
 
@@ -65,7 +53,7 @@ compatible Windows laptop to run it.
   Use **Ctrl+Space** to show suggestions and **Enter** or **Tab** to accept one.
 - Use SQL `WHERE` to filter rows. The grid filter controls are currently
   hidden. For a source build, set `ENABLE_COLUMN_FILTERS = True` in
-  [data_view.py](src/csv_explorer/ui/data_view.py) to restore them.
+  [csv_explorer.py](csv_explorer.py) to restore them.
 
 ## SQL reference
 
