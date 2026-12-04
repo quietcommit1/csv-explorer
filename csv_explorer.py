@@ -21,6 +21,7 @@ from io import StringIO, TextIOWrapper
 from itertools import islice
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter.font import nametofont
 from typing import Optional
 
 __version__ = "0.1.0"
@@ -1336,11 +1337,68 @@ def _bounded_rows(records, limit):
     return rows, False
 
 
+def apply_workspace_theme(root):
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    canvas, panel, ink, muted = "#f1f5fa", "#ffffff", "#172940", "#536780"
+    line, blue, navy = "#d7e1ed", "#205fc4", "#16283f"
+    family = "Segoe UI" if sys.platform == "win32" else nametofont("TkDefaultFont").cget("family")
+    regular = (family, 10)
+    bold = (family, 10, "bold")
+    root.configure(background=canvas)
+    style.configure(".", font=regular, foreground=ink, background=panel, bordercolor=line)
+    style.configure("TFrame", background=panel)
+    style.configure("TLabel", background=panel, foreground=ink)
+    style.configure("Muted.TLabel", background=panel, foreground=muted)
+    style.configure("Section.TLabel", font=bold, foreground=ink)
+    style.configure("Page.TFrame", background=canvas)
+    style.configure("Header.TFrame", background=navy)
+    style.configure(
+        "Title.TLabel", background=navy, foreground="#f9fbff", font=(family, 15, "bold")
+    )
+    style.configure("Footer.TFrame", background=canvas)
+    style.configure("Footer.TLabel", background=canvas, foreground=muted)
+    style.configure("TButton", padding=(11, 6), background=panel, foreground=ink, relief="solid")
+    style.map("TButton", background=[("disabled", "#f1f4f8"), ("active", "#e8f0fa")],
+              foreground=[("disabled", "#76859a")], bordercolor=[("focus", blue)])
+    style.configure("Primary.TButton", background=blue, foreground="#ffffff", font=bold)
+    style.map("Primary.TButton",
+              background=[("disabled", "#e3eaf4"), ("pressed", "#174d9e"), ("active", "#2b70dd")],
+              foreground=[("disabled", muted)], bordercolor=[("focus", "#8cb8ff")])
+    style.configure("Header.TButton", background="#243b57", foreground="#f2f6fd",
+                    bordercolor="#3c5676")
+    style.map("Header.TButton", background=[("active", "#355375")],
+              bordercolor=[("focus", "#8cb8ff")])
+    style.configure("TNotebook", background=canvas, borderwidth=0, tabmargins=(0, 0, 0, 0))
+    style.configure("TNotebook.Tab", background="#e7eef7", foreground=muted, padding=(12, 8))
+    style.map("TNotebook.Tab", background=[("selected", panel), ("active", "#edf3fb")],
+              foreground=[("selected", "#174b94")])
+    style.configure("Treeview", background=panel, fieldbackground=panel, foreground=ink,
+                    bordercolor=line, borderwidth=1, rowheight=28)
+    style.configure("Treeview.Heading", background="#eaf0f8", foreground=ink, font=bold,
+                    padding=(9, 7), bordercolor=line, relief="flat")
+    style.map("Treeview", background=[("selected", "#dceaff")],
+              foreground=[("selected", "#173e75")])
+    style.map("Treeview.Heading", background=[("active", "#dee9f7")])
+    style.configure("Sources.Treeview", borderwidth=0, rowheight=32)
+    style.configure("TCombobox", padding=(5, 4), fieldbackground=panel, arrowsize=13)
+    style.configure("Vertical.TScrollbar", arrowsize=11, background="#d4dfed", troughcolor=panel)
+    style.configure("Horizontal.TScrollbar", arrowsize=11, background="#d4dfed", troughcolor=panel)
+    style.configure("Horizontal.TProgressbar", background=blue, troughcolor="#dce5f0",
+                    bordercolor=canvas, thickness=6)
+    root.option_add("*Listbox.background", panel)
+    root.option_add("*Listbox.foreground", ink)
+    root.option_add("*Listbox.selectBackground", "#dceaff")
+    root.option_add("*Listbox.selectForeground", "#173e75")
+    root.option_add("*Listbox.font", regular)
+
+
 class ResultGrid(ttk.Frame):
     def __init__(self, parent):
         super().__init__(parent)
         self.rows = []
         self.tree = ttk.Treeview(self, show="headings", selectmode="browse")
+        self.tree.tag_configure("alternate", background="#f4f7fc")
         ybar = ttk.Scrollbar(self, command=self.tree.yview)
         xbar = ttk.Scrollbar(self, orient="horizontal", command=self.tree.xview)
         self.tree.configure(yscrollcommand=ybar.set, xscrollcommand=xbar.set)
@@ -1359,7 +1417,7 @@ class ResultGrid(ttk.Frame):
             self.tree.heading(col, text=name)
             self.tree.column(col, width=155, minwidth=55, stretch=False)
         for i, row in enumerate(rows):
-            self.tree.insert("", "end", iid=str(i), values=[
+            self.tree.insert("", "end", iid=str(i), tags=("alternate",) if i % 2 else (), values=[
                 "NULL" if value is None else str(value)[:512] for value in row
             ])
 
@@ -1375,13 +1433,14 @@ class SqlInput(ttk.Frame):
         self.sources = sources
         self.default = default
         self.gutter = tk.Text(
-            self, width=5, padx=4, takefocus=False, borderwidth=0, wrap="none",
-            background="#26354a", foreground="#abbed5", font="TkFixedFont", state="disabled",
+            self, width=5, padx=4, pady=8, takefocus=False, borderwidth=0, wrap="none",
+            background="#1c2c43", foreground="#a3b7d2", font="TkFixedFont", state="disabled",
         )
         self.gutter.grid(row=0, column=0, sticky="ns")
         self.text = tk.Text(
-            self, undo=True, wrap="none", padx=8, font="TkFixedFont", borderwidth=0,
-            background="#1c2635", foreground="#e5edf8", insertbackground="white",
+            self, undo=True, wrap="none", height=10, padx=11, pady=8,
+            font="TkFixedFont", borderwidth=0,
+            background="#111f31", foreground="#e5edf8", insertbackground="white",
             selectbackground="#3b6496",
         )
         self.text.grid(row=0, column=1, sticky="nsew")
@@ -1409,7 +1468,9 @@ class SqlInput(ttk.Frame):
         self.text.bind("<Escape>", lambda event: self._hide())
         self.text.bind("<Down>", lambda event: self._move_choice(1))
         self.text.bind("<Up>", lambda event: self._move_choice(-1))
-        self.text.bind("<FocusOut>", lambda event: self.after_idle(self._hide_on_blur))
+        self.text.bind(
+            "<FocusOut>", lambda _: self.winfo_toplevel().after_idle(self._hide_on_blur)
+        )
         self.popup = None
         self._prefix = 0
         self._choices = {}
@@ -1449,6 +1510,8 @@ class SqlInput(ttk.Frame):
             self.popup = None
 
     def _hide_on_blur(self):
+        if not self.winfo_exists():
+            return
         if self.focus_get() not in (self.text, getattr(self, "choices", None)):
             self._hide()
 
@@ -1540,18 +1603,26 @@ class SqlTab(ttk.Frame):
         self.source = source
         toolbar = ttk.Frame(self)
         toolbar.pack(fill="x", pady=(0, 8))
-        ttk.Button(toolbar, text="Run query", command=self.run).pack(side="left")
+        ttk.Button(toolbar, text="Run query", style="Primary.TButton", command=self.run).pack(
+            side="left"
+        )
         ttk.Button(toolbar, text="Export query CSV", command=self.export).pack(side="left", padx=8)
         caption = f"{source.name}  |  {Path(source.source_path).name}" if source else "SQLite SQL"
-        ttk.Label(toolbar, text=caption).pack(side="left", padx=8)
+        ttk.Label(toolbar, text=caption, style="Muted.TLabel").pack(side="left", padx=8)
+        ttk.Label(toolbar, text="Ctrl+Enter", style="Muted.TLabel").pack(side="right")
         panels = ttk.Panedwindow(self, orient="vertical")
         panels.pack(fill="both", expand=True)
         self.editor = SqlInput(panels, app.sources, source)
-        self.results = ResultGrid(panels)
-        panels.add(self.editor, weight=1)
-        panels.add(self.results, weight=1)
+        results_panel = ttk.Frame(panels)
+        results_header = ttk.Frame(results_panel, padding=(0, 8, 0, 6))
+        results_header.pack(fill="x")
+        ttk.Label(results_header, text="Query results", style="Section.TLabel").pack(side="left")
         self.status = tk.StringVar(value="Ready")
-        ttk.Label(self, textvariable=self.status).pack(anchor="w", pady=(5, 0))
+        ttk.Label(results_header, textvariable=self.status, style="Muted.TLabel").pack(side="right")
+        self.results = ResultGrid(results_panel)
+        self.results.pack(fill="both", expand=True)
+        panels.add(self.editor, weight=1)
+        panels.add(results_panel, weight=2)
         self.editor.text.bind("<Control-Return>", self._run_key)
 
     def _run_key(self, _event):
@@ -1605,8 +1676,11 @@ class DataTab(ttk.Frame):
         self.total = tk.StringVar(value="")
         toolbar = ttk.Frame(self)
         toolbar.pack(fill="x", pady=(0, 8))
-        caption = f"{ref.name}  |  {len(ref.columns)} columns  |  {ref.encoding}"
-        ttk.Label(toolbar, text=caption).pack(side="left")
+        title = ttk.Frame(self, padding=(0, 0, 0, 5))
+        title.pack(fill="x", before=toolbar)
+        ttk.Label(title, text=Path(ref.source_path).name, style="Section.TLabel").pack(side="left")
+        caption = f"{ref.name}  |  {len(ref.columns)} columns  |  {ref.encoding.upper()}"
+        ttk.Label(toolbar, text=caption, style="Muted.TLabel").pack(side="left")
         for label, action in (
             ("Update field", lambda: FieldDialog(app, self)),
             ("NULL and duplicates", lambda: QualityDialog(app, ref)),
@@ -1860,11 +1934,13 @@ class App:
     def __init__(self, root):
         self.root = root
         self.root.title("CSV Explorer")
-        self.root.geometry("1200x770")
-        self.root.minsize(720, 470)
+        self.root.geometry("1220x790")
+        self.root.minsize(880, 520)
+        apply_workspace_theme(root)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.icon = tk.PhotoImage(data=_ICON_PNG)
         self.root.iconphoto(True, self.icon)
+        self.header_icon = self.icon.subsample(2)
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.catalog = self.pool.submit(SQLiteCatalog).result()
         self.events = queue.SimpleQueue()
@@ -1887,20 +1963,72 @@ class App:
         self.root.configure(menu=menubar)
         self.root.bind("<Control-o>", lambda _: self.open())
         self.root.bind("<Control-n>", lambda _: self.new_sql())
-        top = ttk.Frame(self.root, padding=(10, 8))
-        top.pack(fill="x")
-        ttk.Button(top, text="Open CSV", command=self.open).pack(side="left")
-        ttk.Button(top, text="New SQL query", command=self.new_sql).pack(side="left", padx=8)
-        ttk.Button(top, text="Close tab", command=self.close_tab).pack(side="left")
-        self.tabs = ttk.Notebook(self.root)
-        self.tabs.pack(fill="both", expand=True, padx=10)
+        header = ttk.Frame(self.root, style="Header.TFrame", padding=(14, 11))
+        header.pack(fill="x")
+        ttk.Label(header, image=self.header_icon, style="Title.TLabel").pack(side="left")
+        ttk.Label(header, text="CSV Explorer", style="Title.TLabel").pack(side="left", padx=(9, 0))
+        ttk.Button(header, text="Open CSV", style="Primary.TButton", command=self.open).pack(
+            side="right"
+        )
+        ttk.Button(header, text="New SQL query", style="Header.TButton", command=self.new_sql).pack(
+            side="right", padx=8
+        )
+        ttk.Button(header, text="Close tab", style="Header.TButton", command=self.close_tab).pack(
+            side="right"
+        )
+
+        workspace = ttk.Frame(self.root, style="Page.TFrame", padding=(12, 12, 12, 0))
+        workspace.pack(fill="both", expand=True)
+        workspace.columnconfigure(1, weight=1)
+        workspace.rowconfigure(0, weight=1)
+        sidebar = ttk.Frame(workspace, padding=12)
+        sidebar.grid(row=0, column=0, sticky="ns", padx=(0, 10))
+        ttk.Label(sidebar, text="Open files", style="Section.TLabel").pack(anchor="w", pady=(0, 8))
+        source_panel = ttk.Frame(sidebar)
+        source_panel.pack(fill="both", expand=True)
+        self.source_list = ttk.Treeview(
+            source_panel, columns=("table", "filename"), show="headings", selectmode="browse",
+            style="Sources.Treeview",
+        )
+        self.source_list.heading("table", text="SQL")
+        self.source_list.heading("filename", text="File")
+        self.source_list.column("table", width=45, minwidth=45, stretch=False)
+        self.source_list.column("filename", width=155, minwidth=90)
+        self.source_list.grid(row=0, column=0, sticky="nsew")
+        horizontal = ttk.Scrollbar(
+            source_panel, orient="horizontal", command=self.source_list.xview
+        )
+        vertical = ttk.Scrollbar(source_panel, command=self.source_list.yview)
+        horizontal.grid(row=1, column=0, sticky="ew")
+        vertical.grid(row=0, column=1, sticky="ns")
+        self.source_list.configure(xscrollcommand=horizontal.set, yscrollcommand=vertical.set)
+        source_panel.columnconfigure(0, weight=1)
+        source_panel.rowconfigure(0, weight=1)
+        self.source_list.bind("<ButtonRelease-1>", self._browse_source)
+        self.source_list.bind("<Return>", self._browse_source)
+        self.file_count = tk.StringVar(value="No files open")
+        ttk.Label(sidebar, textvariable=self.file_count, style="Muted.TLabel").pack(
+            anchor="w", pady=(8, 0)
+        )
+
+        self.tabs = ttk.Notebook(workspace)
+        self.tabs.grid(row=0, column=1, sticky="nsew")
         self.tabs.bind("<<NotebookTabChanged>>", self._dismiss_suggestions)
-        footer = ttk.Frame(self.root, padding=(10, 6))
-        footer.pack(fill="x")
-        ttk.Label(footer, textvariable=self.status).pack(side="left")
-        self.progress = ttk.Progressbar(footer, length=180)
-        self.progress.pack(side="right")
+        footer = ttk.Frame(self.root, style="Footer.TFrame", padding=(14, 7))
+        footer.pack(side="bottom", before=workspace, fill="x")
+        ttk.Label(footer, textvariable=self.status, style="Footer.TLabel").pack(side="left")
+        ttk.Label(footer, text="SQLite  /  Local files", style="Footer.TLabel").pack(side="right")
+        self.progress = ttk.Progressbar(footer, length=150)
+        self.progress.pack(side="right", padx=12)
         self.new_sql()
+
+    def _browse_source(self, _event=None):
+        selection = self.source_list.selection()
+        if self.busy or not selection:
+            return
+        ref = self.sources[selection[0]]
+        tab = self._data_tab(ref)
+        self.tabs.select(tab)
 
     def _dismiss_suggestions(self, _event):
         selected = self.tabs.select()
@@ -1962,19 +2090,38 @@ class App:
                 return
         self.submit("Opening CSV", lambda p: self.catalog.open(path, p, **options), self.show_file)
 
+    def _data_tab(self, ref):
+        tab = self.data_tabs.get(ref.name)
+        if tab is None:
+            tab = DataTab(self, ref)
+            self.data_tabs[ref.name] = tab
+            self.tabs.add(tab, text=f"Data {ref.name}")
+            tab.reset()
+        return tab
+
     def show_file(self, ref):
-        self.sources[ref.name] = ref
-        if ref.name not in self.data_tabs:
-            data = DataTab(self, ref)
-            self.data_tabs[ref.name] = data
-            self.tabs.add(data, text=Path(ref.source_path).name)
-            data.reset()
+        if ref.name not in self.sources:
+            self.sources[ref.name] = ref
+            self.source_list.insert(
+                "", "end", iid=ref.name, values=(ref.name, Path(ref.source_path).name)
+            )
+            count = len(self.sources)
+            self.file_count.set(f"{count} {'file' if count == 1 else 'files'} open")
+        self.source_list.selection_set(ref.name)
+        self._data_tab(ref)
         if ref.name in self.sql_tabs:
             tab = self.sql_tabs[ref.name]
             self.tabs.select(tab)
             tab.editor.text.focus_set()
         else:
+            blank = next((
+                tab for tab in self.tabs.winfo_children()
+                if isinstance(tab, SqlTab) and tab.source is None
+                and not tab.editor.text.get("1.0", "end-1c").strip()
+            ), None)
             self.new_sql(ref)
+            if blank is not None:
+                blank.destroy()
 
     def new_sql(self, source=None):
         if source is None and self.tabs.select():

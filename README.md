@@ -34,7 +34,9 @@ Tk, and SQLite for compatible Windows machines.
   lets you choose a single-character separator, override encoding detection, or
   open a headerless file. Supported encodings include UTF-8, UTF-16 with a byte
   order mark, and Windows-1252.
-- The data tab reads pages directly from the source. **Count rows** scans the
+- Select a file in **Open files** to show its data tab. The sidebar lists
+  each file next to its SQL table name. The data tab reads pages directly
+  from the source. **Count rows** scans the
   file in the background. The text in each grid cell is a preview, and CSV
   exports include the full values.
 - A new file gets a short name such as `t1` and opens with
