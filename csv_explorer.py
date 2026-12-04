@@ -39,7 +39,7 @@ SAMPLE_BYTES = 8192
 DELIMITER_SAMPLE_BYTES = 256 * 1024
 
 
-DEFAULT_DELIMITERS: tuple[str, ...] = (",", "|", "\t", ";", ":", "^", "~", "||", "|~|")
+DEFAULT_DELIMITERS: tuple[str, ...] = (",", "|", "\t", ";", ":", "^", "~", "||")
 
 
 DEFAULT_QUOTE = '"'
@@ -60,6 +60,7 @@ class DelimiterResult:
     delimiter: str
     confidence: float
     column_count: int
+    alternative: str | None = None
 
 
 def _read_head(path: str, size: int = SAMPLE_BYTES) -> bytes:
@@ -153,31 +154,34 @@ def detect_delimiter(
             pending.clear()
             if len(non_empty) == max_lines:
                 break
-    best: Optional[tuple[float, str, float, int]] = None
+    candidates = {}
     for delim in delimiters:
         counts = [_count_outside_quotes(line, delim, quote) for line in non_empty]
-        if not counts:
-            continue
-        count = counts[0]
-        if not count:
-            continue
-        consistency = counts.count(count) / len(counts)
-        score = consistency ** 2 * count
-        column_count = count + 1
-        if best is None or score > best[0]:
-            best = (score, delim, min(1.0, consistency), column_count)
+        if counts and counts[0]:
+            count = counts[0]
+            candidates[delim] = count, counts.count(count) / len(counts)
 
-    if best is None:
+    alternative = None
+    if "|" in candidates and "||" in candidates:
+        pipes, pipe_confidence = candidates["|"]
+        pairs, pair_confidence = candidates["||"]
+        if pipes == 2 * pairs and pair_confidence >= 0.8:
+            # The same pairs should not score twice for a single pipe.
+            del candidates["|"]
+            if pipe_confidence >= 0.8:
+                alternative = "|"
+    if not candidates:
         return DelimiterResult(delimiter=",", confidence=0.3, column_count=1)
-    _, delim, confidence, column_count = best
-    return DelimiterResult(delimiter=delim, confidence=confidence, column_count=column_count)
+    delim = max(candidates, key=lambda key: candidates[key][0] * candidates[key][1] ** 2)
+    count, confidence = candidates[delim]
+    return DelimiterResult(delim, confidence, count + 1, alternative if delim == "||" else None)
 
 
 class IngestionError(Exception):
     """Raised when a file cannot be ingested or inspected."""
 
 
-# ── DuckDB catalog ──
+# ── CSV parsing and format-preserving edits ──
 
 def quote_identifier(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
@@ -227,7 +231,7 @@ _MAX_RECORD = 2_000_000
 
 def supports_edit(ref: TableRef) -> bool:
     return (
-        len(ref.delimiter) == 1
+        (len(ref.delimiter) == 1 or ref.delimiter == "||")
         and len(ref.quote) == 1
         and ref.escape == ref.quote
         and ref.encoding in _ENCODINGS
@@ -248,12 +252,10 @@ def _record_lines(source, raw: list[str]) -> Iterator[str]:
 
 
 def _replace_fields(
-    raw: str, fields: list[str], changes: dict[int, str | None], ref: TableRef
+    raw: str, fields: list[str | None], changes: dict[int, str | None], ref: TableRef
 ) -> str:
     delim, quote = ref.delimiter, ref.quote
-    q = re.escape(quote)
-    d = re.escape(delim)
-    field = re.compile(rf'(?:{q}(?:{q}{q}|[^{q}])*{q}|(?!{q})[^{d}\r\n]*)')
+    field = _field_pattern(ref)
     start = 0
     copied_to = 0
     parts = []
@@ -262,8 +264,7 @@ def _replace_fields(
         if match is None:
             raise ValueError("Could not locate the original field.")
         end = match.end()
-        remainder = raw[end:end + 1]
-        if index < len(ref.columns) - 1 and remainder != delim:
+        if index < len(ref.columns) - 1 and not raw.startswith(delim, end):
             raise ValueError("The source record uses unsupported quoting.")
         if index in changes:
             value = changes[index]
@@ -276,12 +277,12 @@ def _replace_fields(
                 elif (
                     original.startswith(quote)
                     or not value
-                    or any(char in value for char in (delim, quote, "\r", "\n", "\ufeff"))
+                    or any(char in value for char in (delim[0], quote, "\r", "\n", "\ufeff"))
                 ):
                     value = quote + value.replace(quote, quote * 2) + quote
                 parts.extend((raw[copied_to:start], value))
                 copied_to = end
-        start = end + 1
+        start = end + len(delim)
     if raw[end:] not in ("", "\r", "\n", "\r\n"):
         raise ValueError("The source record uses unsupported quoting.")
     return "".join((*parts, raw[copied_to:]))
@@ -319,10 +320,7 @@ def stage_edit(
                     dst.write("\ufeff")
                 with TextIOWrapper(binary, encoding=codec, newline="") as src:
                     raw: list[str] = []
-                    reader = csv.reader(
-                        _record_lines(src, raw), delimiter=ref.delimiter,
-                        quotechar=ref.quote, strict=True,
-                    )
+                    reader = _reader(src, raw, ref)
                     progress("Checking the key and writing a temporary copy", 0)
                     last_percent = 0
                     header = ref.has_header
@@ -996,9 +994,61 @@ _ICON_PNG = (
 )
 
 
+def _reader(handle, raw, ref):
+    lines = _record_lines(handle, raw)
+    if ref.delimiter == "||":
+        return _double_pipe_records(lines, ref.quote)
+    return csv.reader(lines, delimiter=ref.delimiter, quotechar=ref.quote, strict=True)
+
+
+def _double_pipe_records(lines, quote):
+    for line in lines:
+        if line in ("\r", "\n", "\r\n"):
+            yield []
+            continue
+        fields = []
+        start = 0
+        while True:
+            if line.startswith(quote, start):
+                parts = []
+                pos = start + 1
+                while True:
+                    end = line.find(quote, pos)
+                    if end < 0:
+                        parts.append(line[pos:])
+                        line = next(lines, None)
+                        if line is None:
+                            raise ValueError("Unterminated quoted field.")
+                        pos = 0
+                    elif line.startswith(quote, end + 1):
+                        parts.append(line[pos:end + 1])
+                        pos = end + 2
+                    else:
+                        parts.append(line[pos:end])
+                        pos = end + 1
+                        break
+                fields.append("".join(parts))
+            else:
+                pos = line.find("||", start)
+                if pos < 0:
+                    pos = len(line.rstrip("\r\n"))
+                fields.append(line[start:pos] if start != pos else None)
+            if line.startswith("||", pos):
+                start = pos + 2
+            else:
+                if line[pos:] not in ("", "\r", "\n", "\r\n"):
+                    raise ValueError("Expected a double pipe or end of record after the field.")
+                yield fields
+                break
+
+
 def _field_pattern(ref):
-    q, d = re.escape(ref.quote), re.escape(ref.delimiter)
-    return re.compile(rf'(?:{q}(?:{q}{q}|[^{q}])*{q}|(?!{q})[^{d}\r\n]*)')
+    q = re.escape(ref.quote)
+    if ref.delimiter == "||":
+        bare = r"(?:[^|\r\n]|\|(?!\|))*"
+    else:
+        bare = rf"[^{re.escape(ref.delimiter)}\r\n]*"
+    return re.compile(rf'(?:{q}(?:{q}{q}|[^{q}])*{q}|(?!{q}){bare})')
 
 
 def _records(ref, progress=None):
@@ -1011,12 +1061,10 @@ def _records(ref, progress=None):
         with open(ref.source_path, "r", encoding=codec, newline="") as handle:
             raw = []
             field_pattern = _field_pattern(ref)
-            reader = csv.reader(
-                _record_lines(handle, raw), delimiter=ref.delimiter, strict=True
-            )
+            reader = _reader(handle, raw, ref)
             for i, fields in enumerate(reader, 1):
                 if fields:
-                    if "" in fields:
+                    if ref.delimiter != "||" and "" in fields:
                         record = "".join(raw)
                         pos = 0
                         for column, value in enumerate(fields):
@@ -1026,7 +1074,7 @@ def _records(ref, progress=None):
                             end = match.end()
                             if end == pos and value == "":
                                 fields[column] = None
-                            pos = end + 1
+                            pos = end + len(ref.delimiter)
                     yield i, fields
                 raw.clear()
                 if progress and i % 4096 == 0:
@@ -1085,6 +1133,11 @@ def _statements(sql):
         yield sql[start:]
 
 
+class DelimiterChoice(Exception):
+    def __init__(self, options):
+        self.options = options
+
+
 class SQLiteCatalog:
     def __init__(self):
         self._temp = tempfile.TemporaryDirectory(prefix="csv-explorer-")
@@ -1102,15 +1155,24 @@ class SQLiteCatalog:
         self._loaded = set()
         self._counter = 0
 
-    def open(self, path, progress, *, delimiter=None, encoding=None, has_header=True):
+    def open(
+        self, path, progress, *, delimiter=None, encoding=None, has_header=True,
+        confirm_delimiter=False,
+    ):
         path = os.path.realpath(path)
         version = fingerprint(os.stat(path))
         progress("Detecting CSV format", -1)
         encoding = detect_encoding(path, encoding).encoding
         codec = "utf-16" if encoding.startswith("utf-16-") else encoding
-        delimiter = delimiter or detect_delimiter(path, codec).delimiter
-        if len(delimiter) != 1:
-            raise ValueError("Choose a single-character separator in Open with options.")
+        if delimiter is None:
+            detected = detect_delimiter(path, codec)
+            delimiter = detected.delimiter
+            if detected.alternative and confirm_delimiter:
+                raise DelimiterChoice(
+                    {"delimiter": delimiter, "encoding": encoding, "has_header": has_header}
+                )
+        if delimiter not in DEFAULT_DELIMITERS:
+            raise ValueError("Choose a supported separator in Open with options.")
         for ref in self.sources.values():
             if (os.path.normcase(ref.source_path), ref.source_version, ref.delimiter,
                 ref.encoding, ref.has_header) == (
@@ -1743,29 +1805,44 @@ def _key_order(ref):
 
 
 class FormatDialog(simpledialog.Dialog):
+    _separators = (None, ",", "\t", ";", "|", "||", "^", ":", "~")
+    _encodings = (None, "utf-8", "windows-1252")
+
+    def __init__(self, parent, title, suggested=None):
+        self.suggested = suggested or {}
+        super().__init__(parent, title)
+
     def body(self, frame):
         ttk.Label(frame, text="Separator").grid(row=0, column=0, sticky="w")
         self.separator = ttk.Combobox(frame, state="readonly", values=(
-            "Automatic", "Comma", "Tab", "Semicolon", "Pipe", "Caret", "Colon", "Tilde"
+            "Automatic", "Comma", "Tab", "Semicolon", "Single pipe (|)",
+            "Double pipe (||)", "Caret", "Colon", "Tilde",
         ))
-        self.separator.current(0)
+        self.separator.current(self._separators.index(self.suggested.get("delimiter")))
         self.separator.grid(row=0, column=1, padx=6, pady=4)
         ttk.Label(frame, text="Encoding").grid(row=1, column=0, sticky="w")
         self.encoding = ttk.Combobox(frame, state="readonly", values=(
             "Automatic", "UTF-8", "Windows-1252",
         ))
-        self.encoding.current(0)
+        codec = self.suggested.get("encoding")
+        self.encoding.current(self._encodings.index(codec) if codec in self._encodings else 0)
         self.encoding.grid(row=1, column=1, padx=6, pady=4)
-        self.header = tk.BooleanVar(value=True)
+        self.header = tk.BooleanVar(value=self.suggested.get("has_header", True))
         ttk.Checkbutton(frame, text="First row contains column names", variable=self.header).grid(
             row=2, column=0, columnspan=2, sticky="w"
         )
+        if self.suggested:
+            ttk.Label(
+                frame,
+                text="A single pipe treats || as two separators with an empty field between them.",
+                wraplength=360,
+            ).grid(row=3, column=0, columnspan=2, pady=(5, 0), sticky="w")
         return self.separator
 
     def apply(self):
         self.result = {
-            "delimiter": (None, ",", "\t", ";", "|", "^", ":", "~")[self.separator.current()],
-            "encoding": (None, "utf-8", "windows-1252")[self.encoding.current()],
+            "delimiter": self._separators[self.separator.current()],
+            "encoding": self._encodings[self.encoding.current()],
             "has_header": self.header.get(),
         }
 
@@ -2088,7 +2165,24 @@ class App:
             options = FormatDialog(self.root, "CSV format").result
             if options is None:
                 return
-        self.submit("Opening CSV", lambda p: self.catalog.open(path, p, **options), self.show_file)
+        def open_source(progress):
+            try:
+                return self.catalog.open(path, progress, confirm_delimiter=True, **options)
+            except DelimiterChoice as choice:
+                return choice
+
+        def opened(result):
+            if isinstance(result, DelimiterChoice):
+                chosen = FormatDialog(self.root, "Choose pipe delimiter", result.options).result
+                if chosen is not None:
+                    self.submit(
+                        "Opening CSV", lambda p: self.catalog.open(path, p, **chosen),
+                        self.show_file,
+                    )
+            else:
+                self.show_file(result)
+
+        self.submit("Opening CSV", open_source, opened)
 
     def _data_tab(self, ref):
         tab = self.data_tabs.get(ref.name)

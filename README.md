@@ -31,8 +31,9 @@ Tk, and SQLite for compatible Windows machines.
 ## Browse and query CSVs
 
 - **Open CSV** detects the separator and encoding. **File > Open with options**
-  lets you choose a single-character separator, override encoding detection, or
-  open a headerless file. Supported encodings include UTF-8, UTF-16 with a byte
+  lets you choose a separator, including **Double pipe (||)**, override
+  encoding detection, or open a headerless file. If both pipe formats fit the
+  sample, the app asks you which separator to use. Supported encodings include UTF-8, UTF-16 with a byte
   order mark, and Windows-1252.
 - Select a file in **Open files** to show its data tab. The sidebar lists
   each file next to its SQL table name. The data tab reads pages directly
