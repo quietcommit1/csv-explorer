@@ -1,202 +1,104 @@
 # CSV Explorer
 
-CSV Explorer is an offline desktop app for browsing large CSV and delimited
-files, joining files with DuckDB SQL, checking data quality, exporting query
-results, and saving targeted edits. Values such as `0000123` and `001.00`
-are read as text.
-
-- [Install or build](#run-from-source)
-- [Open and inspect files](#open-and-inspect)
-- [SQL reference and examples](#sql-reference)
-- [Check for missing values and duplicates](#data-quality)
-- [Save edits to the original CSV](#save-edits-to-the-original-csv)
-- [Work with large files](#files-up-to-50-gb)
+This single-file edition uses Python's standard library. Tkinter provides the
+desktop interface and SQLite runs SQL. Work stays local to your computer.
 
 ## Run from source
 
-This branch contains the entire app in `csv_explorer.py`, including the
-window icon. From the repo folder, use Python 3.10 or newer.
+Use Python 3.10 or newer with Tkinter available. On Windows, run this from the
+branch folder.
 
 ```powershell
-python -m pip install -r requirements.txt
 python csv_explorer.py
 ```
 
-## Build the Windows executable
+Use `python -m tkinter` to check whether your Python installation has Tkinter.
+The app has no runtime packages to install with pip.
 
-Run these commands from the repo folder on Windows.
+## Optional Windows executable
+
+If your organization approves PyInstaller, build on a Windows machine with
+that tool installed. You can install the build tool and run the build as follows.
 
 ```powershell
-python -m pip install -r requirements.txt -r requirements-build.txt
+python -m pip install -r requirements-build.txt
 python csv_explorer.py --build-exe
 ```
 
-The output is `dist/windows/CSV Explorer.exe`. You can copy that file to a
-compatible Windows laptop and run it without installing Python there.
+The output is `dist/windows/CSV Explorer.exe`. The executable bundles Python,
+Tk, and SQLite for compatible Windows machines.
 
-## Open and inspect
+## Browse and query CSVs
 
-- **Open CSV** opens CSV, TSV, TXT, PSV, and other delimited text files. It
-  detects the encoding and separator and shows progress while loading in the
-  background. **File → Open with options** lets you choose the separator,
-  override the encoding, or open a headerless file. Automatic encoding
-  detection covers UTF-8, UTF-16 with a byte order mark, and Windows-1252.
-- The file gets a data tab and a SQL tab. The SQL tab opens with a 100-row
-  preview query ready to run. Short SQL names such as `t1` and `t2` appear
-  in the tabs and beside the source name.
-- The data grid supports paging in batches of 100, 1,000, or 10,000 rows.
-  **Count rows** scans the source on demand. Later pages can take longer
-  because a CSV has no row index.
-- The SQL editor has line numbers, syntax highlighting, and a resizable
-  results pane. Press **Run query** or **Ctrl+Enter** to run the editor or
-  only the highlighted SQL. Table and column suggestions appear as you type.
-  Use **Ctrl+Space** to show suggestions and **Enter** or **Tab** to accept one.
-- Use SQL `WHERE` to filter rows. The grid filter controls are currently
-  hidden. For a source build, set `ENABLE_COLUMN_FILTERS = True` in
-  [csv_explorer.py](csv_explorer.py) to restore them.
+- **Open CSV** detects the separator and encoding. **File > Open with options**
+  lets you choose a single-character separator, override encoding detection, or
+  open a headerless file. Supported encodings include UTF-8, UTF-16 with a byte
+  order mark, and Windows-1252.
+- The data tab reads pages directly from the source. **Count rows** scans the
+  file in the background. The text in each grid cell is a preview, and CSV
+  exports include the full values.
+- A new file gets a short name such as `t1` and opens with
+  `SELECT * FROM t1 LIMIT 100` ready to run. Use **Run query** or **Ctrl+Enter**.
+  The editor supports selected SQL, line numbers, syntax highlighting, and
+  suggestions. Use **Ctrl+Space** to open suggestions and **Enter** or **Tab**
+  to accept one.
+- Use **Export query CSV** to write the full output of one selected or entered
+  `SELECT` statement to a separate file. The grid displays up to 1,000 query
+  results and may show fewer for wide rows.
 
-## SQL reference
+## SQLite examples
 
-Opened CSVs are DuckDB views with text columns. You can join any files open in
-the same app session, query a file twice using aliases, and use the DuckDB
-functions available in your installed version. The editor and record checks
-display up to 1,000 result rows, with fewer rows for very wide results. Use
-`COPY` or **Export all matches** when you need the complete result.
-
-| Task | SQL |
-| --- | --- |
-| Browse, filter, and sort | `SELECT`, `DISTINCT`, `WHERE`, `IN`, `BETWEEN`, `LIKE`, `ORDER BY`, `LIMIT`, `OFFSET` |
-| Summarize or reshape data | `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP BY`, `HAVING`, `SUMMARIZE`, `PIVOT`, `UNPIVOT` |
-| Clean or calculate values for a result | `TRIM`, `LOWER`, `REPLACE`, `COALESCE`, `NULLIF`, `CASE`, `CAST`, `TRY_CAST`, regular expressions, date functions |
-| Combine or compare files | Joins, `UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT` |
-| Break down a complex query | `WITH` common table expressions, subqueries, `EXISTS`, `NOT EXISTS` |
-| Rank or calculate across rows | `ROW_NUMBER`, `RANK`, `LAG`, `LEAD`, aggregates with `OVER`, and `QUALIFY` |
-| Inspect the schema or execution plan | `DESCRIBE`, `EXPLAIN`, `EXPLAIN ANALYZE` |
-| Work on a session copy | `CREATE TEMP TABLE … AS SELECT`, then `INSERT`, `UPDATE`, `DELETE`, or `ALTER TABLE` on the temporary table |
-| Export a query | `COPY (SELECT …) TO 'new-file.csv' (FORMAT CSV, HEADER true)` |
-| Save a change to a source CSV | A single `UPDATE` statement with literal values and one exact key equality matching a single record |
-
-See the [DuckDB SQL reference](https://duckdb.org/docs/current/sql/introduction),
-[join syntax](https://duckdb.org/docs/stable/sql/query_syntax/from), and
-[window functions](https://duckdb.org/docs/stable/sql/functions/window_functions)
-for more syntax. Automatic extension installation and loading are disabled
-in the app. Functions that require extensions depend on what is available in
-your DuckDB environment.
-
-### Sample files
-
-Save these examples to two files and open them in order in a fresh session.
-Copy each SQL block into the editor and run it. The last example in
-[Save edits](#save-edits-to-the-original-csv) updates the sample source file
-after you confirm the save.
-
-**enrollments.csv** becomes `t1`.
-
-```csv
-roll_number,student,section,score,enrolled_on,status
-001,Ada,A,92,2026-07-01,Pending
-002,Dev,B,88,2026-07-02,Complete
-002,Dev,B,91,2026-07-03,Complete
-003,Mira,A,,2026-07-03,Pending
-```
-
-**advisors.csv** becomes `t2`.
-
-```csv
-roll_number,advisor
-001,Rao
-002,Shah
-004,Patel
-```
-
-### Filter, sort, and calculate
-
-Use single quotes for values and double quotes for column names with spaces,
-such as `"Roll Number"`. Keep ID comparisons as text to preserve leading
-zeros. Use `TRY_CAST` for numeric or date calculations. It returns SQL NULL
-for values that cannot be converted.
-
-```sql
-SELECT roll_number, student, TRY_CAST(score AS DECIMAL(10, 2)) AS score_value
-FROM t1
-WHERE status = 'Complete'
-  AND TRY_CAST(enrolled_on AS DATE) >= DATE '2026-07-01'
-ORDER BY score_value DESC
-LIMIT 100;
-```
-
-### Join and compare files
-
-| Join | What it returns |
-| --- | --- |
-| `INNER JOIN` or `JOIN` | Records that match on both sides |
-| `LEFT JOIN` / `RIGHT JOIN` | Every record from the left or right file, respectively, with available matches |
-| `FULL OUTER JOIN` | Matched records and unmatched records from both files |
-| `SEMI JOIN` | Left-side records with at least one match |
-| `ANTI JOIN` | Left-side records without a match |
-| `CROSS JOIN` | Every possible pair |
-| `ASOF JOIN` | At most one nearest qualifying match per left-side record, commonly used for time series |
-| `POSITIONAL JOIN` | Pairs by physical row position, filling missing values at the end with NULL |
-| `NATURAL JOIN` | Uses all column names shared by both inputs as the join keys |
-| `LATERAL` | Lets a subquery use columns from an input listed before it |
-
-Add the advisor to each enrollment and keep enrollments without an advisor.
-Duplicate keys can produce multiple matched rows.
+Open two files with a common `roll_number` column. In this example `t1`
+contains student enrollments and `t2` contains advisors. The app keeps CSV
+columns as text, so IDs retain their leading zeros.
 
 ```sql
 SELECT e.roll_number, e.student, a.advisor
 FROM t1 AS e
 LEFT JOIN t2 AS a ON e.roll_number = a.roll_number
-ORDER BY e.roll_number, e.enrolled_on;
+ORDER BY e.roll_number;
 ```
 
-Compare which roll numbers exist in only one of the two files.
+Use `EXISTS` or `NOT EXISTS` to see which enrollments have an advisor or lack
+one. The `NOT EXISTS` example includes unmatched enrollments.
 
 ```sql
-SELECT DISTINCT e.roll_number, 'enrollments only' AS side
-FROM t1 AS e ANTI JOIN t2 AS a USING (roll_number)
-UNION ALL
-SELECT DISTINCT a.roll_number, 'advisors only' AS side
-FROM t2 AS a ANTI JOIN t1 AS e USING (roll_number)
-ORDER BY roll_number;
+SELECT e.roll_number, e.student
+FROM t1 AS e
+WHERE NOT EXISTS (
+    SELECT 1 FROM t2 AS a WHERE a.roll_number = e.roll_number
+);
 ```
 
-### Summarize data and select the latest record per key
+Find repeated keys across the file.
 
 ```sql
-SELECT section, COUNT(*) AS rows_in_section,
-       COUNT(*) FILTER (WHERE score IS NULL) AS missing_scores,
-       AVG(TRY_CAST(score AS DECIMAL(10, 2))) AS average_score
+SELECT roll_number, COUNT(*) AS occurrences
 FROM t1
-GROUP BY section
-HAVING COUNT(*) >= 2
-ORDER BY section;
+WHERE roll_number IS NOT NULL
+GROUP BY roll_number
+HAVING COUNT(*) > 1;
 ```
 
-```sql
-WITH ranked AS (
-    SELECT *,
-           ROW_NUMBER() OVER (
-               PARTITION BY roll_number
-               ORDER BY TRY_CAST(enrolled_on AS DATE) DESC,
-                        TRY_CAST(score AS DECIMAL(10, 2)) DESC
-           ) AS row_rank
-    FROM t1
-)
-SELECT roll_number, student, score, enrolled_on
-FROM ranked
-WHERE row_rank = 1
-ORDER BY roll_number;
-```
+Use `PRAGMA table_info(t1)` to inspect columns and `EXPLAIN QUERY PLAN SELECT *
+FROM t1` to inspect a query. SQLite supports `INNER`, `LEFT`, `CROSS`, and
+self-joins, CTEs, window functions, and set operations. `RIGHT` and
+`FULL OUTER` joins require SQLite 3.39 or newer. Use
+`SELECT sqlite_version()` to check the version.
+[SQLite SELECT reference](https://www.sqlite.org/lang_select.html) Â·
+[SQLite 3.39 release notes](https://www.sqlite.org/releaselog/3_39_0.html)
 
-This returns one row per key for analysis or export. For real files with ties,
-add an ordering column that decides which row to keep.
+For SQL copied from the main branch, use SQLite equivalents.
 
-### Inspect a table or experiment on a temporary copy
+| DuckDB syntax | Single-file edition |
+| --- | --- |
+| `SEMI JOIN`, `ANTI JOIN` | `EXISTS`, `NOT EXISTS` |
+| `TRY_CAST(score AS REAL)` | `CASE WHEN score REGEXP '^[0-9]+$' THEN CAST(score AS REAL) END` for integer-form scores |
+| `DESCRIBE t1` | `PRAGMA table_info(t1)` |
+| `COPY (SELECT ...) TO ...` | **Export query CSV** |
+| `QUALIFY` | Put the window calculation in a CTE and filter it with `WHERE` |
 
-```sql
-DESCRIBE t1;
-```
+For bulk edits, create a writable session copy, then export your result.
 
 ```sql
 CREATE TEMP TABLE enrollment_work AS SELECT * FROM t1;
@@ -204,76 +106,18 @@ UPDATE enrollment_work SET status = 'Reviewed' WHERE status = 'Pending';
 SELECT * FROM enrollment_work;
 ```
 
-The temporary table lives in the current app session and can use ordinary
-DuckDB table edits. SQL `INSERT`, `DELETE`, schema changes, and bulk
-`UPDATE` apply to writable tables such as this copy. Use a separate export
-path to keep the results.
+To export this example, select only the last `SELECT` and click
+**Export query CSV**.
 
-### Export a full query result
+## Check data quality and save changes
 
-Choose a new output file. Replace the destination with a full path to an
-existing folder to control where the file lands.
-
-```sql
-COPY (
-    SELECT e.roll_number, e.student, a.advisor
-    FROM t1 AS e LEFT JOIN t2 AS a USING (roll_number)
-) TO 'enrollment_report.csv' (FORMAT CSV, HEADER true);
-```
-
-## Data quality
-
-1. Open the data tab and select **NULL and duplicates**.
-2. For **Missing values**, choose columns and the values to check for. **ANY**
-   matches a row if one selected column qualifies. **ALL** requires every
-   selected column to qualify. An unquoted empty field is SQL NULL, a quoted
-   empty field is empty text, and literal `NULL` is text. Whitespace-only
-   fields have their own option.
-3. For **Duplicate keys**, choose a key column such as an ID or roll number.
-   A duplicate key is a non-NULL value that occurs more than once.
-4. Use **Exact key value** to scope either check to one text value. Enter
-   leading zeros as they appear in the file.
-5. Choose **Export all matches** to save the complete result to a separate CSV.
-
-The SQL equivalent for counting repeated keys is useful when you want a
-count per key.
-
-```sql
-SELECT roll_number, COUNT(*) AS occurrences
-FROM t1
-WHERE roll_number IS NOT NULL
-GROUP BY roll_number
-HAVING COUNT(*) > 1
-ORDER BY occurrences DESC, roll_number;
-```
-
-## Save edits to the original CSV
-
-### Update one field from the data tab
-
-1. Open the source file. In its data tab, choose **Update field**.
-2. Choose the ID or roll-number column and enter the exact key. Select the
-   field to change and enter its new text.
-3. Choose **Save to original**. The app streams the CSV to a temporary file
-   beside the source, checks that exactly one record matches, and atomically
-   replaces the original after the copy is complete. Keep other writers out
-   of the file during the save.
-
-All bytes outside the edited fields are preserved, including the original
-encoding, byte order mark, separators, line endings, and other fields’
-quoting. The edited field retains its existing quotes, with quoting added
-as needed for separators, quotes, line breaks, or an empty string. Missing
-keys, duplicate keys, invalid records, and failed replacements leave the
-original in place. In-place updates support single-character separators and
-UTF-8, UTF-16 with a BOM, or Windows-1252.
-
-### Update multiple fields from SQL
-
-Run one `UPDATE` statement with quoted text values or SQL `NULL` in
-`SET` and one equality with a nonempty text key in `WHERE`. The key must match
-exactly one record. Confirm **Save** after reviewing the filename and key.
-A blank text value is written as `''` in SQL. Use `NULL` to clear a field
-to an unquoted empty value where the CSV format can represent it.
+- In a data tab, **NULL and duplicates** checks selected columns for SQL NULL,
+  quoted empty text, or whitespace. **Duplicate keys** finds repeated non-NULL
+  values. Enable **Exact key value** to limit either check to one key.
+  **Export all matches** writes the complete result to a separate CSV.
+- **Update field** edits one field for an exact key. In SQL you can update
+  multiple fields in the same record using quoted values or `NULL`.
+  An exact key must match one record. Confirm the save to replace the source.
 
 ```sql
 UPDATE t1
@@ -281,18 +125,18 @@ SET status = 'Complete', score = '95'
 WHERE roll_number = '001';
 ```
 
-## Files up to 50 GB
+The app writes a temporary sibling file and preserves the original bytes
+outside the edited fields, including the file encoding, separators, and line
+endings. The source remains in place if a key is missing or duplicated.
 
-For UTF-8 files, the app queries the CSV in place. DuckDB can use temporary
-disk for large operations and has a 4 GB engine memory setting. Query memory,
-temporary disk use, and runtime depend on the query and data distribution.
-Legacy encodings that need conversion use a UTF-8 working copy in the system
-temporary directory.
+## Storage and large files
 
-Source edits use a full read and rewrite. For a 50 GB CSV, reserve roughly
-another 50 GB on the source drive for the temporary save, plus room for a UTF-8
-working copy when applicable. A preview limits the results shown. Operations
-such as a full count, sort, or join can still scan the full source.
+The grid and the default SQL preview read records directly from the CSV. A
+query that needs the full source imports it into a temporary SQLite database
+on disk. The session reuses the copy until the source is updated. Large queries
+and exports may need additional temporary disk space. In-place CSV edits need
+enough free space on the source drive for a rewritten copy. The SQLite edition
+has a different performance profile from the main branch.
 
 ## License
 

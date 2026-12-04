@@ -1,4 +1,4 @@
-"""CSV Explorer desktop app and Windows executable builder."""
+"""CSV Explorer using Python's standard library."""
 
 from __future__ import annotations
 
@@ -6,87 +6,27 @@ import base64
 import codecs
 import csv
 import os
+import queue
 import re
+import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
+import tkinter as tk
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field, replace
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from io import StringIO, TextIOWrapper
+from itertools import islice
 from pathlib import Path
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Optional
 
-import duckdb
-from PySide6.QtCore import (
-    QAbstractTableModel,
-    QModelIndex,
-    QObject,
-    QRect,
-    QRegularExpression,
-    QStringListModel,
-    Qt,
-    QThread,
-    Signal,
-    Slot,
-)
-from PySide6.QtGui import (
-    QAction,
-    QColor,
-    QFontDatabase,
-    QIcon,
-    QKeySequence,
-    QPainter,
-    QPixmap,
-    QShortcut,
-    QStandardItem,
-    QStandardItemModel,
-    QSyntaxHighlighter,
-    QTextCharFormat,
-    QTextCursor,
-    QTextFormat,
-)
-from PySide6.QtWidgets import (
-    QApplication,
-    QButtonGroup,
-    QCheckBox,
-    QComboBox,
-    QCompleter,
-    QDialog,
-    QDialogButtonBox,
-    QFileDialog,
-    QFormLayout,
-    QGroupBox,
-    QHBoxLayout,
-    QHeaderView,
-    QLabel,
-    QLineEdit,
-    QMainWindow,
-    QMessageBox,
-    QPlainTextEdit,
-    QProgressBar,
-    QPushButton,
-    QScrollArea,
-    QSplitter,
-    QTableView,
-    QTabWidget,
-    QTextEdit,
-    QToolBar,
-    QTreeView,
-    QVBoxLayout,
-    QWidget,
-)
-
 __version__ = "0.1.0"
-
-
-# ── CSV format detection ──
-
-BOMS: tuple[tuple[bytes, str], ...] = (
-    (b"\xef\xbb\xbf", "utf-8-sig"),
-    (b"\xff\xfe", "utf-16-le"),
-    (b"\xfe\xff", "utf-16-be"),
-)
+Progress = Callable[[str, int], None]
+PREVIEW_BYTES = 16 * 1024 * 1024
+PREVIEW_LIMIT = 1000
 
 
 FALLBACK_ENCODING = "windows-1252"
@@ -128,7 +68,7 @@ def _read_head(path: str, size: int = SAMPLE_BYTES) -> bytes:
 
 def _has_bom(path: str) -> bool:
     head = _read_head(path, 4)
-    return any(head.startswith(bom) for bom, _ in BOMS)
+    return any(head.startswith(bom) for bom in _BOMS.values())
 
 
 def _validate_encoding(path: str, encoding: str) -> None:
@@ -152,7 +92,7 @@ def detect_encoding(path: str, user_override: Optional[str] = None) -> EncodingR
         return EncodingResult(encoding=user_override, confidence=1.0, has_bom=has_bom)
 
     head = _read_head(path)
-    for bom, encoding in BOMS:
+    for encoding, bom in _BOMS.items():
         if head.startswith(bom):
             return EncodingResult(encoding=encoding, confidence=1.0, has_bom=True)
 
@@ -238,21 +178,6 @@ class IngestionError(Exception):
 
 # ── DuckDB catalog ──
 
-DEFAULT_MEMORY_LIMIT = "4GB"
-
-
-_TEMP_PREFIX = "csv_explorer_"
-
-
-_CHUNK = 1024 * 1024
-
-
-Progress = Callable[[str, int], None]
-
-
-PREVIEW_BYTES = 16 * 1024 * 1024
-
-
 def quote_identifier(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
@@ -272,327 +197,23 @@ def fetch_preview(cursor, limit: int) -> tuple[list[tuple], bool]:
         rows.append(row)
     return rows, False
 
-
 @dataclass
 class ColumnInfo:
     name: str
-    type: str = "VARCHAR"
 
 
 @dataclass
 class TableRef:
     name: str
     source_path: str
-    working_path: str  # file DuckDB actually reads (may be a temp transcode/normalisation)
-    columns: list[ColumnInfo] = field(default_factory=list)
-    row_count: Optional[int] = None
+    columns: list[ColumnInfo]
+    source_version: tuple[int, ...]
     has_header: bool = True
     delimiter: str = ","
     encoding: str = "utf-8"
-    temp_files: list[str] = field(default_factory=list)
     quote: str = DEFAULT_QUOTE
     escape: str = DEFAULT_ESCAPE
-    source_version: tuple[int, ...] | None = None
-    _options: OpenOptions | None = field(default=None, repr=False, compare=False)
 
-    def close(self) -> None:
-        for path in self.temp_files:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
-
-
-@dataclass
-class OpenOptions:
-    encoding: Optional[str] = None
-    delimiter: Optional[str] = None
-    quote: str = DEFAULT_QUOTE
-    escape: str = DEFAULT_ESCAPE
-    has_header: Optional[bool] = None  # None -> treat first row as header
-
-
-def _sql_literal(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
-
-
-def _transcode_to_utf8(
-    path: str, encoding: str, directory: str, progress: Progress | None
-) -> str:
-    """Transcode a non-UTF-8 source to a temp UTF-8 file, streaming in chunks."""
-    codec = encoding
-    if encoding.lower() in ("utf-16-le", "utf-16-be"):
-        codec = "utf-16"  # honours and strips the BOM
-    fd, tmp = tempfile.mkstemp(dir=directory, suffix=".utf8.csv")
-    os.close(fd)
-    try:
-        size = max(1, os.path.getsize(path))
-        if progress:
-            progress("Converting a working copy to UTF-8", 0)
-        last_percent = 0
-        with open(path, "r", encoding=codec, newline="") as src, open(
-            tmp, "w", encoding="utf-8", newline=""
-        ) as dst:
-            for chunk in iter(lambda: src.read(_CHUNK), ""):
-                dst.write(chunk)
-                percent = min(99, src.buffer.tell() * 100 // size)
-                if progress and percent != last_percent:
-                    last_percent = percent
-                    progress("Converting a working copy to UTF-8", percent)
-    except BaseException:
-        os.remove(tmp)
-        raise
-    return tmp
-
-
-def _describe(con: "duckdb.DuckDBPyConnection", name: str) -> list[ColumnInfo]:
-    rows = con.execute(f'DESCRIBE "{name}"').fetchall()
-    return [ColumnInfo(name=str(row[0]), type=str(row[1])) for row in rows]
-
-
-class DuckDBCatalog:
-    """Catalog of opened files registered as DuckDB views."""
-
-    def __init__(self, memory_limit: str = DEFAULT_MEMORY_LIMIT):
-        self._temp = tempfile.TemporaryDirectory(prefix=_TEMP_PREFIX)
-        self._con = duckdb.connect(database=":memory:")
-        self._con.execute(f"SET memory_limit={_sql_literal(memory_limit)}")
-        self._con.execute(f"SET temp_directory={_sql_literal(self._temp.name)}")
-        self._con.execute("SET autoinstall_known_extensions=false")
-        self._con.execute("SET autoload_known_extensions=false")
-        self._con.execute("PRAGMA threads=4")
-        self._tables: dict[str, TableRef] = {}
-        self._counter = 0
-
-    def connection(self) -> "duckdb.DuckDBPyConnection":
-        return self._con
-
-    def open(
-        self, path: str, options: OpenOptions | None = None, progress: Progress | None = None
-    ) -> TableRef:
-        options = options or OpenOptions()
-
-        try:
-            return self._open(os.path.realpath(path), options, progress)
-        except Exception as exc:  # noqa: BLE001 - present actionable message
-            raise IngestionError(f"Failed to ingest {path!r}: {exc}") from exc
-
-    def _open(self, path: str, options: OpenOptions, progress: Progress | None) -> TableRef:
-        source_version = fingerprint(os.stat(path))
-        for ref in self._tables.values():
-            if (
-                os.path.normcase(ref.source_path) == os.path.normcase(path)
-                and ref.source_version == source_version
-                and options == ref._options
-            ):
-                return ref
-        if progress:
-            progress("Detecting encoding and delimiter", -1)
-        enc_result: EncodingResult = detect_encoding(path, options.encoding)
-        encoding = enc_result.encoding
-        sample_encoding = "utf-16" if encoding in ("utf-16-le", "utf-16-be") else encoding
-        delimiter = options.delimiter or detect_delimiter(
-            path, sample_encoding, quote=options.quote
-        ).delimiter
-        has_header = options.has_header if options.has_header is not None else True
-        while True:
-            self._counter += 1
-            table_name = f"t{self._counter}"
-            legacy_name = f"csv_tbl_{self._counter}"
-            taken = self._con.execute(
-                "SELECT 1 FROM information_schema.tables WHERE lower(table_name) IN (?, ?) LIMIT 1",
-                [table_name, legacy_name],
-            ).fetchone()
-            if not taken:
-                break
-        working_path = path
-        try:
-            if encoding.lower() not in ("utf-8", "utf-8-sig"):
-                working_path = _transcode_to_utf8(path, encoding, self._temp.name, progress)
-            if progress:
-                progress("Reading column names", -1)
-            self._create_view(
-                table_name, working_path, has_header=has_header, delimiter=delimiter,
-                quote=options.quote, escape=options.escape,
-            )
-            columns = _describe(self._con, table_name)
-            if fingerprint(os.stat(path)) != source_version:
-                raise IngestionError("The source changed while opening. Open it again.")
-            self._con.execute(f'CREATE VIEW "{legacy_name}" AS SELECT * FROM "{table_name}"')
-        except BaseException:
-            self._con.execute(f'DROP VIEW IF EXISTS "{table_name}"')
-            if working_path != path:
-                os.remove(working_path)
-            raise
-        table_ref = TableRef(
-            name=table_name,
-            source_path=path,
-            working_path=working_path,
-            columns=columns,
-            has_header=has_header,
-            delimiter=delimiter,
-            encoding=encoding,
-            temp_files=[working_path] if working_path != path else [],
-            quote=options.quote,
-            escape=options.escape,
-            source_version=source_version,
-            _options=replace(options),
-        )
-        self._tables[table_name] = table_ref
-        return table_ref
-
-    def _create_view(
-        self,
-        name: str,
-        path: str,
-        *,
-        has_header: bool,
-        delimiter: str,
-        quote: str,
-        escape: str,
-    ) -> None:
-        sql = (
-            'CREATE OR REPLACE VIEW "{name}" AS '
-            "SELECT * FROM read_csv_auto("
-            "{path}, "
-            "header = {header}, "
-            "delim = {delim}, "
-            "quote = {quote}, "
-            "escape = {escape}, "
-            "all_varchar = true, "
-            "allow_quoted_nulls = false, "
-            "compression = 'none', "
-            "sample_size = 2048"
-            ")"
-        ).format(
-            name=name,
-            path=_sql_literal(path),
-            header="true" if has_header else "false",
-            delim=_sql_literal(delimiter),
-            quote=_sql_literal(quote),
-            escape=_sql_literal(escape),
-        )
-        self._con.execute(sql)
-
-    def table(self, name: str) -> TableRef:
-        ref = self.find_source(name)
-        if ref is None:
-            raise KeyError(f"Table not registered: {name}")
-        return ref
-
-    def names(self) -> list[str]:
-        return list(self._tables)
-
-    def find_source(self, name: str) -> TableRef | None:
-        name = name.lower()
-        if name.startswith("csv_tbl_"):
-            name = f"t{name.removeprefix('csv_tbl_')}"
-        return self._tables.get(name)
-
-    def is_source(self, path: str) -> bool:
-        if not os.path.exists(path):
-            return False
-        for ref in tuple(self._tables.values()):
-            try:
-                if os.path.samefile(path, ref.source_path):
-                    return True
-            except FileNotFoundError:
-                continue
-        return False
-
-    def export_csv(self, sql: str, params: list[str], destination: str) -> int:
-        if self.is_source(destination):
-            raise ValueError("Choose a destination outside the opened source files.")
-        directory = os.path.dirname(os.path.abspath(destination))
-        fd, stage = tempfile.mkstemp(prefix=".csv-explorer-", suffix=".csv", dir=directory)
-        os.close(fd)
-        try:
-            count = self._con.execute(
-                f"COPY ({sql}) TO {_sql_literal(stage)} (FORMAT CSV, HEADER true)", params
-            ).fetchone()[0]
-            if self.is_source(destination):
-                raise ValueError("The destination now points to an opened source file.")
-            os.replace(stage, destination)
-            return count
-        finally:
-            if os.path.exists(stage):
-                os.remove(stage)
-
-    def row_count(self, name: str) -> int:
-        ref = self.table(name)
-        if ref.row_count is None:
-            ref.row_count = self._con.execute(f'SELECT COUNT(*) FROM "{ref.name}"').fetchone()[0]
-        return ref.row_count
-
-    def update_field(
-        self, ref: TableRef, key_column: int, key: str, column: int, value: str, progress: Progress
-    ) -> bool:
-        return self.update_fields(ref, key_column, key, {column: value}, progress)
-
-    def update_fields(
-        self, ref: TableRef, key_column: int, key: str, changes: dict[int, str | None],
-        progress: Progress,
-    ) -> bool:
-        width = len(ref.columns)
-        if not 0 <= key_column < width or not changes or any(
-            not 0 <= column < width for column in changes
-        ):
-            raise ValueError("Choose a key column and a field to update.")
-        # A partial preview can retain an open CSV scan. Release that result before
-        # replacing the file because Windows denies replacement while it is open.
-        self._con.execute("SELECT 1").fetchall()
-        stage = stage_edit(ref, key_column, key, changes, progress)
-        if stage is None:
-            return False
-        converted = None
-        old_files = ref.temp_files
-        transaction = False
-        try:
-            if old_files:
-                converted = _transcode_to_utf8(str(stage), ref.encoding, self._temp.name, progress)
-                self._con.execute("BEGIN TRANSACTION")
-                transaction = True
-                self._create_view(
-                    ref.name, converted, has_header=ref.has_header, delimiter=ref.delimiter,
-                    quote=ref.quote, escape=ref.escape,
-                )
-            progress("Replacing the original file", -1)
-            if fingerprint(os.stat(ref.source_path)) != ref.source_version:
-                raise ValueError("The source changed during the save. Reopen it before editing.")
-            os.replace(stage, ref.source_path)
-            if transaction:
-                self._con.execute("COMMIT")
-                transaction = False
-                ref.working_path = converted
-                ref.temp_files = [converted]
-                converted = None
-                for path in old_files:
-                    try:
-                        os.remove(path)
-                    except OSError:
-                        pass
-            ref.source_version = fingerprint(os.stat(ref.source_path))
-            ref.row_count = None
-            return True
-        finally:
-            if transaction:
-                self._con.execute("ROLLBACK")
-            if converted:
-                os.remove(converted)
-            stage.unlink(missing_ok=True)
-
-    def interrupt(self) -> None:
-        """Request cancellation of the currently running query."""
-        self._con.interrupt()
-
-    def close(self) -> None:
-        self._con.close()
-        for ref in self._tables.values():
-            ref.close()
-        self._temp.cleanup()
-
-
-# ── Format-preserving edits ──
 
 _BOMS = {"utf-16-le": b"\xff\xfe", "utf-16-be": b"\xfe\xff", "utf-8-sig": b"\xef\xbb\xbf"}
 
@@ -600,7 +221,7 @@ _BOMS = {"utf-16-le": b"\xff\xfe", "utf-16-be": b"\xfe\xff", "utf-8-sig": b"\xef
 _ENCODINGS = {"utf-8", "utf-8-sig", "utf-16-le", "utf-16-be", "windows-1252"}
 
 
-_MAX_RECORD = 2_000_000  # the default record limit of the DuckDB CSV reader
+_MAX_RECORD = 2_000_000
 
 
 def supports_edit(ref: TableRef) -> bool:
@@ -751,9 +372,6 @@ def stage_edit(
     stage.unlink()
     return None
 
-
-# ── SQL UPDATE parsing ──
-
 _IGNORED = re.compile(r"(?:\s|--[^\r\n]*|/\*.*?\*/)*", re.DOTALL)
 
 
@@ -834,1763 +452,6 @@ def parse_update(sql, position, columns):
     if position != len(sql) or not key:
         raise ValueError("Use one WHERE equality with a nonempty quoted key. " + example)
     return key_column, key, changes
-
-
-# ── Background jobs ──
-
-class _Worker(QObject):
-    progress = Signal(str, int)
-    finished = Signal(object, object)
-
-    @Slot(object)
-    def run(self, operation):
-        try:
-            result = operation(self.progress.emit)
-        except Exception as exc:
-            self.finished.emit(None, exc)
-        else:
-            self.finished.emit(result, None)
-
-
-class Jobs(QObject):
-    progress = Signal(str, int)
-    idle = Signal()
-    _run = Signal(object)
-
-    def __init__(self, parent):
-        super().__init__(parent)
-        self._pending = []
-        self._done = None
-        self._thread = QThread(self)
-        self._worker = _Worker()
-        self._worker.moveToThread(self._thread)
-        self._run.connect(self._worker.run)
-        self._worker.progress.connect(self.progress)
-        self._worker.finished.connect(self._finished)
-        self._thread.finished.connect(self._worker.deleteLater)
-        self._thread.start()
-
-    @property
-    def busy(self):
-        return self._done is not None
-
-    def submit(self, label, operation, done):
-        self._pending.append((label, operation, done))
-        if not self.busy:
-            self._start_next()
-
-    def _start_next(self):
-        if self._pending:
-            label, operation, self._done = self._pending.pop(0)
-            self.progress.emit(label, -1)
-            self._run.emit(operation)
-        else:
-            self.idle.emit()
-
-    @Slot(object, object)
-    def _finished(self, result, error):
-        try:
-            self._done(result, error)
-        finally:
-            self._done = None
-            self._start_next()
-
-    def close(self):
-        self._thread.quit()
-        self._thread.wait()
-
-
-# ── Field editing dialog ──
-
-def key_columns(ref):
-    def preferred(item):
-        name = re.sub(r"[^a-z0-9]", "", item[1].name.lower())
-        return name not in {"id", "roll", "rollno", "rollnumber"} and not name.endswith("id")
-
-    return sorted(enumerate(ref.columns), key=preferred)
-
-
-class FieldEditDialog(QDialog):
-    def __init__(self, catalog, ref, jobs, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Update one field")
-        self.setMinimumWidth(480)
-        self._catalog = catalog
-        self._ref = ref
-        self._jobs = jobs
-        self._busy = False
-        self.changed = False
-
-        layout = QVBoxLayout(self)
-        note = QLabel(
-            "Save to the original file using a key that matches exactly one record. "
-            "CSV Explorer writes a temporary copy beside the source before replacing it."
-        )
-        note.setWordWrap(True)
-        layout.addWidget(note)
-        form = QFormLayout()
-        self._key_column = QComboBox()
-        for index, column in key_columns(ref):
-            self._key_column.addItem(column.name, index)
-        self._key = QLineEdit()
-        self._key.setPlaceholderText("Enter the exact ID or roll number")
-        self._column = QComboBox()
-        for index, column in enumerate(ref.columns):
-            self._column.addItem(column.name, index)
-        self._value = QPlainTextEdit()
-        self._value.setPlaceholderText("Leave blank to save an empty string")
-        self._value.setMaximumHeight(100)
-        form.addRow("Key column", self._key_column)
-        form.addRow("Key value", self._key)
-        form.addRow("Field to update", self._column)
-        form.addRow("New value", self._value)
-        layout.addLayout(form)
-        self._status = QLabel()
-        self._status.setTextFormat(Qt.TextFormat.PlainText)
-        self._status.setWordWrap(True)
-        layout.addWidget(self._status)
-        self._progress = QProgressBar()
-        self._progress.hide()
-        layout.addWidget(self._progress)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-        buttons.rejected.connect(self.reject)
-        self._cancel = buttons.button(QDialogButtonBox.StandardButton.Cancel)
-        self._save = QPushButton("Save to original")
-        self._save.setObjectName("primaryButton")
-        self._save.clicked.connect(self._save_field)
-        buttons.addButton(self._save, QDialogButtonBox.ButtonRole.AcceptRole)
-        layout.addWidget(buttons)
-
-    def select_cell(self, index):
-        self._column.setCurrentIndex(index.column())
-        key_column = self._key_column.currentData()
-        key_index = index.siblingAtColumn(key_column)
-        key = key_index.data(Qt.ItemDataRole.UserRole)
-        if isinstance(key, str) and key and "\r" not in key and "\n" not in key:
-            self._key.setText(key)
-
-    def _save_field(self):
-        key = self._key.text()
-        if not key:
-            self._status.setText("Enter an exact key value.")
-            return
-        key_column = self._key_column.currentData()
-        column = self._column.currentData()
-        value = self._value.toPlainText()
-        self._busy = True
-        fields = (self._key_column, self._key, self._column, self._value, self._save, self._cancel)
-        for control in fields:
-            control.setEnabled(False)
-        self._progress.show()
-        self._show_progress("Waiting to save", -1)
-
-        def save(progress):
-            return self._catalog.update_field(self._ref, key_column, key, column, value, progress)
-
-        def done(changed, error):
-            self._jobs.progress.disconnect(self._show_progress)
-            self._busy = False
-            self._progress.hide()
-            for control in fields:
-                control.setEnabled(True)
-            if error:
-                self._status.setText(str(error))
-            elif changed:
-                self.changed = True
-                self.accept()
-            else:
-                self._status.setText("The field already contains that value.")
-
-        self._jobs.progress.connect(self._show_progress)
-        self._jobs.submit("Preparing source update", save, done)
-
-    def _show_progress(self, label, percent):
-        self._status.setText(label)
-        self._progress.setRange(0, 0 if percent < 0 else 100)
-        self._progress.setValue(percent)
-
-    def reject(self):
-        if not self._busy:
-            super().reject()
-
-    def closeEvent(self, event):
-        if self._busy:
-            event.ignore()
-        else:
-            super().closeEvent(event)
-
-
-# ── Data quality checks ──
-
-NULL_BG = QColor("#713c48")
-
-
-PREVIEW_LIMIT = 1000
-
-
-def build_null_condition(
-    columns: list[str],
-    *,
-    include_null: bool,
-    include_empty: bool,
-    include_whitespace: bool,
-    mode: str,  # "ANY" or "ALL"
-) -> Optional[str]:
-    """Build a WHERE-clause fragment matching rows with missing values.
-
-    NULL, empty string and whitespace-only are distinct; literal ``"NULL"``
-    text is never matched unless explicitly added.
-    """
-    per_column: list[str] = []
-    for col in columns:
-        parts: list[str] = []
-        qcol = quote_identifier(col)
-        if include_null:
-            parts.append(f"{qcol} IS NULL")
-        if include_empty:
-            parts.append(f"{qcol} = ''")
-        if include_whitespace:
-            parts.append(f"regexp_full_match({qcol}, '[[:space:]]+')")
-        if parts:
-            per_column.append(f"({' OR '.join(parts)})")
-    if not per_column:
-        return None
-    joiner = " OR " if mode == "ANY" else " AND "
-    return f"({joiner.join(per_column)})"
-
-
-class NullResultModel(QAbstractTableModel):
-    """Read-only table model that highlights NULL cells."""
-
-    def __init__(
-        self,
-        columns: list[str],
-        rows: list[tuple],
-        highlight_null: bool = True,
-    ) -> None:
-        super().__init__()
-        self._columns = list(columns)
-        self._rows = [tuple("" if v is None else str(v) for v in row) for row in rows]
-        self._null_mask = [[v is None for v in row] for row in rows]
-        self._highlight_null = highlight_null
-
-    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: ARG002
-        return len(self._rows)
-
-    def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: ARG002
-        return len(self._columns)
-
-    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
-        if not index.isValid():
-            return None
-        r, c = index.row(), index.column()
-        if role == Qt.ItemDataRole.DisplayRole:
-            if self._null_mask[r][c]:
-                return "NULL"
-            return self._rows[r][c]
-        if (
-            role == Qt.ItemDataRole.BackgroundRole
-            and self._highlight_null
-            and self._null_mask[r][c]
-        ):
-            return NULL_BG
-        return None
-
-    def headerData(
-        self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole
-    ):
-        if role != Qt.ItemDataRole.DisplayRole:
-            return None
-        if orientation == Qt.Orientation.Horizontal:
-            return self._columns[section]
-        return str(section + 1)
-
-
-class NullExplorerDialog(QDialog):
-    """Dedicated dialog for finding records containing missing values."""
-
-    def __init__(self, catalog: DuckDBCatalog, ref: TableRef, parent=None, *, jobs=None) -> None:
-        super().__init__(parent)
-        self._catalog = catalog
-        self._ref = ref
-        self._jobs = jobs
-        self._busy = False
-        self.setWindowTitle("NULL & duplicate records")
-        self.resize(950, 650)
-
-        layout = QVBoxLayout(self)
-        scope = QHBoxLayout()
-        self._check = QComboBox()
-        self._check.addItems(["Missing values", "Duplicate keys"])
-        self._key_column = QComboBox()
-        for _, column in key_columns(ref):
-            self._key_column.addItem(column.name)
-        self._exact = QCheckBox("Exact key value")
-        self._key = QLineEdit()
-        self._key.setPlaceholderText("ID or roll number")
-        self._key.setEnabled(False)
-        self._exact.toggled.connect(self._key.setEnabled)
-        for widget in (
-            QLabel("Check"), self._check, QLabel("Key column"), self._key_column,
-            self._exact, self._key,
-        ):
-            scope.addWidget(widget)
-        layout.addLayout(scope)
-
-        # ---- columns -------------------------------------------------
-        col_group = QGroupBox("Columns to check")
-        col_layout = QVBoxLayout(col_group)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setMaximumHeight(210)
-        col_widget = QWidget()
-        col_inner = QVBoxLayout(col_widget)
-        btn_row = QHBoxLayout()
-        sel_all = QPushButton("Select all")
-        sel_none = QPushButton("Select none")
-        btn_row.addWidget(sel_all)
-        btn_row.addWidget(sel_none)
-        btn_row.addStretch()
-        col_inner.addLayout(btn_row)
-        self._col_checks: dict[str, QCheckBox] = {}
-        for ci in ref.columns:
-            cb = QCheckBox(ci.name)
-            cb.setChecked(True)
-            self._col_checks[ci.name] = cb
-            col_inner.addWidget(cb)
-        col_inner.addStretch()
-        scroll.setWidget(col_widget)
-        col_layout.addWidget(scroll)
-        sel_all.clicked.connect(lambda: self._set_all(True))
-        sel_none.clicked.connect(lambda: self._set_all(False))
-        layout.addWidget(col_group)
-
-        # ---- options -------------------------------------------------
-        opt_group = QGroupBox("Match options")
-        opt_layout = QVBoxLayout(opt_group)
-        self._chk_null = QCheckBox("Include NULL values")
-        self._chk_null.setChecked(True)
-        self._chk_empty = QCheckBox("Include empty strings")
-        self._chk_ws = QCheckBox("Include whitespace-only values")
-        opt_layout.addWidget(self._chk_null)
-        opt_layout.addWidget(self._chk_empty)
-        opt_layout.addWidget(self._chk_ws)
-
-        mode_layout = QHBoxLayout()
-        mode_layout.addWidget(QLabel("Match"))
-        self._mode_any = QCheckBox("ANY column matches")
-        self._mode_any.setChecked(True)
-        self._mode_all = QCheckBox("ALL columns match")
-        self._mode_group = QButtonGroup(self)
-        self._mode_group.setExclusive(True)
-        self._mode_group.addButton(self._mode_any)
-        self._mode_group.addButton(self._mode_all)
-        mode_layout.addWidget(self._mode_any)
-        mode_layout.addWidget(self._mode_all)
-        mode_layout.addStretch()
-        opt_layout.addLayout(mode_layout)
-        layout.addWidget(opt_group)
-
-        # ---- execute -------------------------------------------------
-        self._exec_btn = QPushButton("Run check")
-        self._exec_btn.setObjectName("primaryButton")
-        self._exec_btn.clicked.connect(self._run)
-        layout.addWidget(self._exec_btn)
-        self._check.currentIndexChanged.connect(lambda index: col_group.setVisible(index == 0))
-        self._check.currentIndexChanged.connect(lambda index: opt_group.setVisible(index == 0))
-
-        # ---- results -------------------------------------------------
-        self._count_label = QLabel("No results")
-        self._count_label.setTextFormat(Qt.TextFormat.PlainText)
-        layout.addWidget(self._count_label)
-        self._table = QTableView()
-        self._table.horizontalHeader().setStretchLastSection(True)
-        self._table.horizontalHeader().setSectionResizeMode(
-            QHeaderView.ResizeMode.Interactive
-        )
-        layout.addWidget(self._table, stretch=1)
-
-        # ---- export --------------------------------------------------
-        exp_layout = QHBoxLayout()
-        self._export_btn = QPushButton("Export all matches…")
-        self._export_btn.setEnabled(False)
-        self._export_btn.clicked.connect(self._export)
-        exp_layout.addWidget(self._export_btn)
-        exp_layout.addStretch()
-        layout.addLayout(exp_layout)
-
-        self._last_columns: list[str] = []
-        self._last_rows: list[tuple] = []
-        self._last_query: tuple[str, list[str]] | None = None
-
-    # -- internal ------------------------------------------------------
-    def _set_all(self, checked: bool) -> None:
-        for cb in self._col_checks.values():
-            cb.setChecked(checked)
-
-    def _selected_columns(self) -> list[str]:
-        return [name for name, cb in self._col_checks.items() if cb.isChecked()]
-
-    def _mode(self) -> str:
-        return "ANY" if self._mode_any.isChecked() else "ALL"
-
-    def _run(self) -> None:
-        self._export_btn.setEnabled(False)
-        self._last_rows = []
-        self._last_query = None
-        old_model = self._table.model()
-        self._table.setModel(None)
-        if old_model is not None:
-            old_model.deleteLater()
-        table = quote_identifier(self._ref.name)
-        key = quote_identifier(self._key_column.currentText())
-        exact = self._exact.isChecked()
-        key_filter = f" AND {key} = ?" if exact else ""
-        params = [self._key.text()] if exact else []
-        duplicates = self._check.currentIndex() == 1
-        if duplicates:
-            sql = (
-                f"WITH duplicates AS (SELECT {key} FROM {table} "
-                f"WHERE {key} IS NOT NULL{key_filter} GROUP BY {key} HAVING COUNT(*) > 1) "
-                f"SELECT * FROM {table} SEMI JOIN duplicates USING ({key})"
-            )
-        else:
-            columns = self._selected_columns()
-            condition = build_null_condition(
-                columns,
-                include_null=self._chk_null.isChecked(),
-                include_empty=self._chk_empty.isChecked(),
-                include_whitespace=self._chk_ws.isChecked(),
-                mode=self._mode(),
-            )
-            if condition is None:
-                self._count_label.setText("Select at least one column and one match option.")
-                return
-            if exact and self._key_column.currentText() not in columns:
-                columns.insert(0, self._key_column.currentText())
-            qcols = ", ".join(map(quote_identifier, columns))
-            sql = f"SELECT {qcols} FROM {table} WHERE {condition}{key_filter}"
-
-        def query(_progress):
-            cur = self._catalog.connection().execute(f"{sql} LIMIT {PREVIEW_LIMIT + 1}", params)
-            cols = [str(d[0]) for d in cur.description]
-            return cols, fetch_preview(cur, PREVIEW_LIMIT)
-
-        def done(result, error):
-            self._busy = False
-            self._exec_btn.setEnabled(True)
-            if error:
-                self._count_label.setText(f"Check failed. {error}")
-                return
-            self._last_columns, (rows, more) = result
-            self._last_rows = rows
-            self._last_query = sql, params
-            self._count_label.setText(
-                f"Showing the first {len(rows):,} matches"
-                if more else f"{len(rows):,} matching record(s)"
-            )
-            self._export_btn.setEnabled(bool(rows))
-            model = NullResultModel(self._last_columns, self._last_rows)
-            model.setParent(self._table)
-            self._table.setModel(model)
-
-        self._count_label.setText("Checking records…")
-        self._busy = True
-        self._exec_btn.setEnabled(False)
-        if self._jobs:
-            self._jobs.submit("Checking records", query, done)
-        else:
-            try:
-                result = query(None)
-            except Exception as error:
-                done(None, error)
-            else:
-                done(result, None)
-
-    def reject(self):
-        if not self._busy:
-            super().reject()
-
-    def closeEvent(self, event):
-        if self._busy:
-            event.ignore()
-        else:
-            super().closeEvent(event)
-
-    def _export(self) -> None:
-        if not self._last_query:
-            return
-        path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Export all matching records",
-            "record_check.csv",
-            "CSV (*.csv)",
-        )
-        if not path:
-            return
-        sql, params = self._last_query
-
-        def export(_progress):
-            return self._catalog.export_csv(sql, params, path)
-
-        def done(count, error):
-            self._busy = False
-            self._exec_btn.setEnabled(True)
-            self._export_btn.setEnabled(True)
-            if error:
-                QMessageBox.critical(self, "Export failed", str(error))
-                self._count_label.setText("Export failed")
-            else:
-                self._count_label.setText(f"Exported {count:,} matching records")
-
-        self._count_label.setText("Exporting matching records…")
-        self._busy = True
-        self._export_btn.setEnabled(False)
-        self._exec_btn.setEnabled(False)
-        if self._jobs:
-            self._jobs.submit("Exporting matching records", export, done)
-        else:
-            try:
-                count = export(None)
-            except Exception as error:
-                done(None, error)
-            else:
-                done(count, None)
-
-
-# ── SQL editor and completion ──
-
-_TOKEN = re.compile(r"""--.*|/\*.*?(?:\*/|$)|'(?:[^']|'')*(?:'|$)|"(?:[^"]|"")*(?:"|$)|\w+|\S""")
-
-
-_TABLE_CONTEXT = re.compile(r"\b(?:FROM|JOIN|UPDATE|INTO|TABLE)\s+$", re.IGNORECASE)
-
-
-_TABLE_REFERENCE = re.compile(r'\b(?:FROM|JOIN|UPDATE|INTO)\s+"?([\w]+)"?', re.IGNORECASE)
-
-
-_QUALIFIER = re.compile(r'("?[\w]+"?)\.\s*$')
-
-
-_KEYWORDS = (
-    "SELECT", "FROM", "WHERE", "JOIN", "AS", "AND", "OR", "GROUP BY", "ORDER BY",
-    "LIMIT", "ASC", "DESC", "DISTINCT", "IS NULL", "IS NOT NULL", "COUNT", "UPDATE", "SET",
-)
-
-
-class _SqlHighlight(QSyntaxHighlighter):
-    def __init__(self, document):
-        super().__init__(document)
-        words = (
-            "SELECT|FROM|WHERE|AS|AND|OR|NOT|IN|IS|NULL|LIKE|ORDER|BY|GROUP|"
-            "HAVING|LIMIT|OFFSET|ASC|DESC|JOIN|LEFT|RIGHT|INNER|ON|DISTINCT|"
-            "WITH|UNION|ALL|UPDATE|SET|CREATE|TABLE|DROP|INSERT|INTO|VALUES|"
-            "DELETE|CASE|WHEN|THEN|ELSE|END|BETWEEN|CAST|OVER|PARTITION|"
-            "COPY|TRUE|FALSE|COUNT|SUM|AVG|MIN|MAX"
-        )
-        self._tokens = QRegularExpression(
-            rf'''(--.*|/\*|\*/)|('(?:[^']|'')*')|("(?:[^"]|"")*")|'''
-            rf"(\b(?:{words})\b)|(\b[0-9]+(?:\.[0-9]+)?\b)",
-            QRegularExpression.PatternOption.CaseInsensitiveOption,
-        )
-        self._comment_close = QRegularExpression(r"\*/")
-        self._colors = tuple(map(QColor, ("#8997aa", "#a8d7a5", "#ecd4a3", "#9dc4ff", "#e2b1ef")))
-
-    def highlightBlock(self, text):
-        self.setCurrentBlockState(0)
-        position = 0
-        if self.previousBlockState() == 1:
-            position = self._comment_end(text, 0, 0)
-            if self.currentBlockState():
-                return
-        while (match := self._tokens.match(text, position)).hasMatch():
-            start, position = match.capturedStart(), match.capturedEnd()
-            if match.captured() == "/*":
-                position = self._comment_end(text, start, position)
-                continue
-            group = match.lastCapturedIndex()
-            self.setFormat(start, position - start, self._colors[group - 1])
-
-    def _comment_end(self, text, start, content):
-        match = self._comment_close.match(text, content)
-        if not match.hasMatch():
-            self.setCurrentBlockState(1)
-            end = len(text.encode("utf-16-le", errors="surrogatepass")) // 2
-        else:
-            end = match.capturedEnd()
-        self.setFormat(start, end - start, self._colors[0])
-        return end
-
-
-class _LineNumbers(QWidget):
-    def paintEvent(self, event):
-        self.parent().paint_line_numbers(event, self)
-
-
-class SqlCodeEditor(QPlainTextEdit):
-    def __init__(self):
-        super().__init__()
-        self.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
-        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        self.setPlaceholderText("SELECT * FROM t1 LIMIT 10;")
-        self.default_table = None
-        self._tables = {}
-        self._suggestions = QStringListModel(self)
-        self._completion = QCompleter(self._suggestions, self)
-        self._completion.setWidget(self)
-        self._completion.popup().setObjectName("sqlSuggestions")
-        self._completion.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
-        self._completion.setMaxVisibleItems(9)
-        self._completion.activated[str].connect(self._insert_completion)
-        self._replacements = {}
-        self._prefix_length = 0
-        suggest = QShortcut(QKeySequence("Ctrl+Space"), self)
-        suggest.activated.connect(lambda: self._suggest(force=True))
-        self._gutter = _LineNumbers(self)
-        self._highlight = _SqlHighlight(self.document())
-        self.blockCountChanged.connect(self._resize_gutter)
-        self.updateRequest.connect(self._update_gutter)
-        self.cursorPositionChanged.connect(self._highlight_line)
-        self._resize_gutter()
-        self._highlight_line()
-
-    def add_source(self, ref):
-        self._tables[ref.name] = [column.name for column in ref.columns]
-
-    def keyPressEvent(self, event):
-        popup = self._completion.popup()
-        if popup.isVisible() and event.modifiers() == Qt.KeyboardModifier.NoModifier:
-            if event.key() in (Qt.Key.Key_Enter, Qt.Key.Key_Return, Qt.Key.Key_Tab):
-                name = popup.currentIndex().data() or self._completion.currentCompletion()
-                popup.hide()
-                if name:
-                    self._insert_completion(name)
-                event.accept()
-                return
-            if event.key() == Qt.Key.Key_Escape:
-                popup.hide()
-                event.accept()
-                return
-        super().keyPressEvent(event)
-        if event.text() or event.key() in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
-            self._suggest()
-        else:
-            popup.hide()
-
-    def _suggest(self, force=False):
-        popup = self._completion.popup()
-        cursor = self.textCursor()
-        if cursor.hasSelection():
-            popup.hide()
-            return
-        start = QTextCursor(cursor)
-        start.movePosition(QTextCursor.MoveOperation.StartOfBlock, QTextCursor.MoveMode.KeepAnchor)
-        line = start.selectedText()
-        tokens = list(_TOKEN.finditer(line))
-        last = tokens[-1] if tokens and tokens[-1].end() == len(line) else None
-        word = last.group() if last else ""
-        if word.startswith(("'", "--", "/*")) or (
-            word.startswith('"') and len(word) % 2 == 0 and word.endswith('"')
-        ):
-            popup.hide()
-            return
-        prefix = word if word.startswith('"') or word.isidentifier() else ""
-        context = line[:-len(prefix)] if prefix else line
-        table_only = bool(_TABLE_CONTEXT.search(context))
-        qualifier = _QUALIFIER.search(context)
-        if not (prefix or force or table_only or qualifier):
-            popup.hide()
-            return
-        prefix_text = prefix[1:].replace('""', '"') if prefix.startswith('"') else prefix
-        self._replacements = self._matches(table_only, qualifier)
-        self._prefix_length = len(prefix.encode("utf-16-le", errors="surrogatepass")) // 2
-        self._suggestions.setStringList(list(self._replacements))
-        self._completion.setCompletionPrefix(prefix_text)
-        if not self._completion.completionCount():
-            popup.hide()
-            return
-        if not force and self._completion.completionCount() == 1:
-            match = self._completion.currentCompletion()
-            if match.casefold() == prefix_text.casefold() and not self._replacements[match]:
-                popup.hide()
-                return
-        popup.setCurrentIndex(self._completion.completionModel().index(0, 0))
-        rect = self.cursorRect()
-        rect.setWidth(max(220, min(440, popup.sizeHintForColumn(0) + 28)))
-        self._completion.complete(rect)
-
-    def _matches(self, table_only, qualifier):
-        if table_only:
-            return dict.fromkeys(self._tables, None)
-        if qualifier:
-            tables = [qualifier[1].strip('"').lower()]
-        else:
-            tables = [
-                name.lower().replace("csv_tbl_", "t", 1)
-                for name in _TABLE_REFERENCE.findall(self.toPlainText())
-                if name.lower().replace("csv_tbl_", "t", 1) in self._tables
-            ]
-            if not tables and self.default_table:
-                tables = [self.default_table]
-        columns = {
-            name: quote_identifier(name)
-            for table in dict.fromkeys(tables)
-            for name in self._tables.get(table, ())
-        }
-        if not qualifier:
-            for word in (*self._tables, *_KEYWORDS):
-                columns.setdefault(word, None)
-        return columns
-
-    def _insert_completion(self, name):
-        cursor = self.textCursor()
-        cursor.setPosition(cursor.position() - self._prefix_length, QTextCursor.MoveMode.KeepAnchor)
-        cursor.insertText(self._replacements[name] or name)
-        self.setTextCursor(cursor)
-
-    def _gutter_width(self):
-        return 16 + self.fontMetrics().horizontalAdvance("9" * len(str(self.blockCount())))
-
-    def _resize_gutter(self):
-        width = self._gutter_width()
-        self.setViewportMargins(width, 0, 0, 0)
-        rect = self.contentsRect()
-        self._gutter.setGeometry(QRect(rect.left(), rect.top(), width, rect.height()))
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._resize_gutter()
-
-    def _update_gutter(self, rect, dy):
-        if dy:
-            self._gutter.scroll(0, dy)
-        else:
-            self._gutter.update(0, rect.y(), self._gutter.width(), rect.height())
-
-    def _highlight_line(self):
-        selection = QTextEdit.ExtraSelection()
-        selection.format = QTextCharFormat()
-        selection.format.setBackground(QColor("#283244"))
-        selection.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
-        selection.cursor = QTextCursor(self.textCursor())
-        selection.cursor.clearSelection()
-        self.setExtraSelections([selection])
-        self._gutter.update()
-
-    def paint_line_numbers(self, event, gutter):
-        painter = QPainter(gutter)
-        painter.fillRect(event.rect(), QColor("#20252e"))
-        painter.setFont(self.font())
-        block = self.firstVisibleBlock()
-        current = self.textCursor().blockNumber()
-        offset = self.contentOffset()
-        while block.isValid():
-            top = round(self.blockBoundingGeometry(block).translated(offset).top())
-            if top > event.rect().bottom():
-                break
-            height = round(self.blockBoundingRect(block).height())
-            if top + height >= event.rect().top() and block.isVisible():
-                number = block.blockNumber()
-                painter.setPen(QColor("#d7e6fa" if number == current else "#8997aa"))
-                painter.drawText(
-                    0, top, gutter.width() - 7, height,
-                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop, str(number + 1),
-                )
-            block = block.next()
-
-
-# ── SQL tab and results ──
-
-class SqlResultModel(QAbstractTableModel):
-    def __init__(self, columns: list[str], rows: list[tuple], offset=0, parent=None) -> None:
-        super().__init__(parent)
-        self._columns = list(columns)
-        self._rows = list(rows)
-        self._offset = offset
-
-    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: ARG002
-        return len(self._rows)
-
-    def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: ARG002
-        return len(self._columns)
-
-    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
-        if not index.isValid():
-            return None
-        value = self._rows[index.row()][index.column()]
-        if role == Qt.ItemDataRole.DisplayRole:
-            return "NULL" if value is None else str(value)
-        if role == Qt.ItemDataRole.ToolTipRole:
-            return "SQL NULL" if value is None else str(value)
-        if role == Qt.ItemDataRole.UserRole:
-            return value
-        if role == Qt.ItemDataRole.ForegroundRole and value is None:
-            return QColor("#a7b9dd")
-        return None
-
-    def headerData(
-        self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole
-    ):
-        if role != Qt.ItemDataRole.DisplayRole:
-            return None
-        if orientation == Qt.Orientation.Horizontal:
-            return self._columns[section]
-        return f"{self._offset + section + 1:,}"
-
-
-class SqlEditorTab(QWidget):
-    source_updated = Signal(object)
-
-    def __init__(self, catalog: DuckDBCatalog, jobs, refs=(), source=None, parent=None) -> None:
-        super().__init__(parent)
-        self._catalog = catalog
-        self._jobs = jobs
-        self.source = source
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(9)
-
-        self._editor = SqlCodeEditor()
-        self.setFocusProxy(self._editor)
-        for ref in refs:
-            self.add_source(ref)
-        btn_row = QHBoxLayout()
-        self._run_btn = QPushButton("Run query")
-        self._run_btn.setObjectName("primaryButton")
-        self._run_btn.setToolTip("Run the selected SQL or the whole editor (Ctrl+Enter)")
-        self._run_btn.clicked.connect(self._run_query)
-        shortcut = QShortcut(QKeySequence("Ctrl+Return"), self)
-        shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        shortcut.activated.connect(self._run_query)
-        btn_row.addWidget(self._run_btn)
-        self._source_label = QLabel()
-        self._source_label.setTextFormat(Qt.TextFormat.PlainText)
-        btn_row.addWidget(self._source_label, 1)
-        btn_row.addStretch()
-        self._position = QLabel()
-        self._editor.cursorPositionChanged.connect(self._show_position)
-        self._show_position()
-        btn_row.addWidget(self._position)
-        layout.addLayout(btn_row)
-
-        panels = QSplitter(Qt.Orientation.Vertical)
-        panels.addWidget(self._editor)
-        self._results = QTableView()
-        self._results.setAlternatingRowColors(True)
-        header = self._results.horizontalHeader()
-        header.setStretchLastSection(True)
-        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        panels.addWidget(self._results)
-        panels.setChildrenCollapsible(False)
-        panels.setSizes([280, 340])
-        layout.addWidget(panels, stretch=1)
-
-        self._status = QLabel("Ready")
-        layout.addWidget(self._status)
-        if source is not None:
-            self.prepare_source(source)
-
-    def add_source(self, ref):
-        self._editor.add_source(ref)
-
-    def prepare_source(self, ref):
-        self.source = ref
-        self._editor.default_table = ref.name
-        self._source_label.setText(f"{ref.name}  ·  {Path(ref.source_path).name}")
-        self._source_label.setToolTip(ref.source_path)
-        self._editor.setPlainText(f"SELECT *\nFROM {ref.name}\nLIMIT 100;")
-
-    def is_blank(self):
-        return self.source is None and not self._editor.toPlainText().strip()
-
-    def _show_position(self):
-        cursor = self._editor.textCursor()
-        self._position.setText(f"Ln {cursor.blockNumber() + 1}, Col {cursor.positionInBlock() + 1}")
-
-    def _run_query(self) -> None:
-        cursor = self._editor.textCursor()
-        sql = (cursor.selection().toPlainText() if cursor.hasSelection()
-               else self._editor.toPlainText()).strip()
-        if not sql or not self._run_btn.isEnabled():
-            return
-        table = target(sql)
-        if table:
-            ref = self._catalog.find_source(table[0])
-            if ref is not None:
-                self._save_update(ref, sql, table[1])
-                return
-        self._run_btn.setEnabled(False)
-        self._status.setText("Running query…")
-
-        def query(_progress):
-            con = self._catalog.connection()
-            statements = con.extract_statements(sql)
-            bounded_sql = sql
-            if len(statements) == 1 and statements[0].type == duckdb.StatementType.SELECT:
-                bounded_sql = con.sql(sql).limit(PREVIEW_LIMIT + 1).sql_query()
-            cursor = con.execute(bounded_sql)
-            columns = [desc[0] for desc in cursor.description or ()]
-            return columns, fetch_preview(cursor, PREVIEW_LIMIT)
-
-        def done(result, error):
-            self._run_btn.setEnabled(True)
-            if error:
-                self._status.setText("Query failed")
-                QMessageBox.critical(self, "SQL error", str(error))
-                return
-            columns, (rows, more) = result
-            old_model = self._results.model()
-            self._results.setModel(
-                SqlResultModel(columns, rows, parent=self._results)
-            )
-            if old_model is not None:
-                old_model.deleteLater()
-            prefix = "First " if more else ""
-            self._status.setText(
-                f"{prefix}{len(rows):,} rows displayed  ·  {len(columns):,} columns"
-            )
-
-        self._jobs.submit("Running SQL query", query, done)
-
-    def _save_update(self, ref, sql, position):
-        try:
-            key_column, key, changes = parse_update(sql, position, ref.columns)
-            if not supports_edit(ref):
-                raise ValueError("Saving requires a supported encoding and separator.")
-        except ValueError as error:
-            self._status.setText("CSV update could not run")
-            QMessageBox.warning(self, "CSV update", str(error))
-            return
-        confirmation = QMessageBox(self)
-        confirmation.setIcon(QMessageBox.Icon.Warning)
-        confirmation.setWindowTitle("Save CSV update")
-        confirmation.setTextFormat(Qt.TextFormat.PlainText)
-        filename = Path(ref.source_path).name
-        key_name = ref.columns[key_column].name
-        confirmation.setText(
-            f"Update {len(changes):,} field(s) in {filename} where {key_name} = {key!r}?"
-        )
-        confirmation.setInformativeText(
-            "This replaces the original file after the key matches exactly one record."
-        )
-        confirmation.setStandardButtons(
-            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Cancel
-        )
-        confirmation.setDefaultButton(QMessageBox.StandardButton.Cancel)
-        if confirmation.exec() != QMessageBox.StandardButton.Save:
-            return
-        self._run_btn.setEnabled(False)
-        self._status.setText("Saving CSV update…")
-
-        def save(progress):
-            return self._catalog.update_fields(ref, key_column, key, changes, progress)
-
-        def done(changed, error):
-            self._run_btn.setEnabled(True)
-            if error:
-                self._status.setText("CSV update failed")
-                QMessageBox.critical(self, "CSV update failed", str(error))
-            elif changed:
-                self._status.setText(f"Saved one record in {ref.name}")
-                self.source_updated.emit(ref)
-            else:
-                self._status.setText("The record already contains those values")
-
-        self._jobs.submit("Preparing CSV update", save, done)
-
-
-# ── Data grid ──
-
-ENABLE_COLUMN_FILTERS = False
-
-
-class DataView(QWidget):
-    FILTERS = {
-        "Contains": "contains({column}, ?)",
-        "Equals": "{column} = ?",
-        "Starts with": "starts_with({column}, ?)",
-        "Ends with": "ends_with({column}, ?)",
-        "Is NULL": "{column} IS NULL",
-        "Is not NULL": "{column} IS NOT NULL",
-        "Is empty": "{column} = ''",
-    }
-
-    def __init__(self, catalog, ref, jobs, parent=None):
-        super().__init__(parent)
-        self._catalog = catalog
-        self._ref = ref
-        self._jobs = jobs
-        self._page = 0
-        self._offsets = [0]
-        self._more = False
-        self._columns = [column.name for column in ref.columns]
-        self._table_name = quote_identifier(ref.name)
-        self._filters: dict[str, tuple[str, str]] = {}
-        self._loading = False
-        self._generation = 0
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(9)
-        title = QLabel()
-        title.setTextFormat(Qt.TextFormat.PlainText)
-        title.setText(Path(ref.source_path).name)
-        title.setObjectName("datasetTitle")
-        title.setToolTip(ref.source_path)
-        layout.addWidget(title)
-
-        actions = QHBoxLayout()
-        format_info = f"{len(ref.columns):,} columns   ·   {ref.encoding.upper()}"
-        actions.addWidget(
-            QLabel(f"SQL table  {ref.name}   ·   {format_info}")
-        )
-        actions.addStretch()
-        self._count = QPushButton("Count rows")
-        self._count.clicked.connect(self._count_rows)
-        actions.addWidget(self._count)
-        self._quality = QPushButton("NULL and duplicates")
-        self._quality.clicked.connect(self._show_quality)
-        actions.addWidget(self._quality)
-        self._edit = QPushButton("Update field…")
-        self._edit.clicked.connect(self._edit_field)
-        if not supports_edit(ref):
-            self._edit.setToolTip("Saving requires a supported single-character separator.")
-        actions.addWidget(self._edit)
-        layout.addLayout(actions)
-
-        filter_bar = QWidget()
-        filters = QHBoxLayout(filter_bar)
-        filters.setContentsMargins(0, 0, 0, 0)
-        filters.addWidget(QLabel("Column filter"))
-        self._filter_column = QComboBox()
-        self._filter_column.addItems(self._columns)
-        self._filter_column.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
-        )
-        self._filter_column.setMinimumContentsLength(16)
-        self._filter_column.currentTextChanged.connect(self._show_column_filter)
-        filters.addWidget(self._filter_column)
-        self._filter_operator = QComboBox()
-        self._filter_operator.addItems(self.FILTERS)
-        self._filter_operator.currentTextChanged.connect(self._filter_operator_changed)
-        filters.addWidget(self._filter_operator)
-        self._filter_value = QLineEdit()
-        self._filter_value.setPlaceholderText("Exact text, including leading zeros")
-        self._filter_value.returnPressed.connect(self._apply_filter)
-        filters.addWidget(self._filter_value, 1)
-        self._filter_apply = QPushButton("Apply filter")
-        self._filter_apply.clicked.connect(self._apply_filter)
-        filters.addWidget(self._filter_apply)
-        self._filter_remove = QPushButton("Remove")
-        self._filter_remove.clicked.connect(self._remove_filter)
-        filters.addWidget(self._filter_remove)
-        self._filter_clear = QPushButton("Clear all")
-        self._filter_clear.clicked.connect(self._clear_filters)
-        filters.addWidget(self._filter_clear)
-        layout.addWidget(filter_bar)
-        filter_bar.setVisible(ENABLE_COLUMN_FILTERS)
-        self._filter_status = QLabel()
-        self._filter_status.setTextFormat(Qt.TextFormat.PlainText)
-        self._filter_status.hide()
-        layout.addWidget(self._filter_status)
-
-        self._grid = QTableView()
-        self._grid.setAlternatingRowColors(True)
-        self._grid.verticalHeader().setDefaultSectionSize(26)
-        header = self._grid.horizontalHeader()
-        header.setDefaultSectionSize(150)
-        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        if ENABLE_COLUMN_FILTERS:
-            header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            header.customContextMenuRequested.connect(self._select_filter_column)
-            header.setToolTip("Right-click a column header to choose its filter.")
-        layout.addWidget(self._grid, 1)
-
-        nav = QHBoxLayout()
-        nav.addWidget(QLabel("Rows per page"))
-        self._size = QComboBox()
-        self._size.addItems(["100", "1000", "10000"])
-        self._size.setCurrentText("1000")
-        self._size.currentTextChanged.connect(self._change_size)
-        nav.addWidget(self._size)
-        nav.addStretch()
-        self._info = QLabel()
-        nav.addWidget(self._info)
-        self._previous = QPushButton("Previous")
-        self._previous.clicked.connect(lambda: self._load_page(self._page - 1))
-        nav.addWidget(self._previous)
-        self._next = QPushButton("Next")
-        self._next.clicked.connect(lambda: self._load_page(self._page + 1))
-        nav.addWidget(self._next)
-        layout.addLayout(nav)
-        self._load_page(0)
-
-    def _set_busy(self, busy):
-        self._loading = busy
-        self._size.setEnabled(not busy)
-        self._count.setEnabled(not busy)
-        self._quality.setEnabled(not busy)
-        self._edit.setEnabled(not busy and supports_edit(self._ref))
-        self._previous.setEnabled(not busy and self._page > 0)
-        self._next.setEnabled(not busy and self._more)
-        self._filter_column.setEnabled(not busy)
-        self._filter_operator.setEnabled(not busy)
-        self._filter_apply.setEnabled(not busy)
-        self._filter_remove.setEnabled(
-            not busy and self._filter_column.currentText() in self._filters
-        )
-        self._filter_clear.setEnabled(not busy and bool(self._filters))
-        self._filter_operator_changed()
-
-    def _load_page(self, page):
-        size = int(self._size.currentText())
-        offset = self._offsets[page]
-        generation = self._generation
-        where, values = self._filter_query()
-        self._set_busy(True)
-        self._info.setText(f"Loading page {page + 1:,}…")
-
-        def read(_progress):
-            cursor = self._catalog.connection().execute(
-                f"SELECT * FROM {self._table_name}{where} LIMIT ? OFFSET ?",
-                [*values, size + 1, offset],
-            )
-            return fetch_preview(cursor, size)
-
-        def done(result, error):
-            if generation != self._generation:
-                return
-            if error:
-                old_model = self._grid.model()
-                self._grid.setModel(None)
-                if old_model is not None:
-                    old_model.deleteLater()
-                self._more = False
-                self._info.setText(f"Could not load page {page + 1:,}")
-                self._info.setToolTip(str(error))
-            else:
-                rows, self._more = result
-                self._page = page
-                self._offsets[page + 1:] = [offset + len(rows)] if self._more else []
-                old_model = self._grid.model()
-                columns = [
-                    f"{name}  ▾" if name in self._filters else name for name in self._columns
-                ]
-                model = SqlResultModel(columns, rows, offset, self._grid)
-                self._grid.setModel(model)
-                if old_model is not None:
-                    old_model.deleteLater()
-                self._info.setToolTip("")
-                self._describe_page()
-            self._set_busy(False)
-
-        self._jobs.submit(f"Loading page {page + 1:,}", read, done)
-
-    def _change_size(self, _text):
-        self.refresh()
-
-    def refresh(self):
-        self._generation += 1
-        self._count.setText("Count matches" if self._filters else "Count rows")
-        self._page = 0
-        self._more = False
-        self._offsets = [0]
-        self._load_page(0)
-
-    def _select_filter_column(self, point):
-        index = self._grid.horizontalHeader().logicalIndexAt(point)
-        if not self._loading and index >= 0:
-            self._filter_column.setCurrentIndex(index)
-            focus = self._filter_value if self._filter_value.isEnabled() else self._filter_operator
-            focus.setFocus()
-
-    def _filter_operator_changed(self):
-        clause = self.FILTERS[self._filter_operator.currentText()]
-        self._filter_value.setEnabled(not self._loading and "?" in clause)
-
-    def _show_column_filter(self, column):
-        operator, value = self._filters.get(column, ("Contains", ""))
-        self._filter_operator.setCurrentText(operator)
-        self._filter_value.setText(value)
-        self._filter_remove.setEnabled(not self._loading and column in self._filters)
-
-    def _apply_filter(self):
-        column = self._filter_column.currentText()
-        self._filters[column] = self._filter_operator.currentText(), self._filter_value.text()
-        self._filters_changed()
-
-    def _remove_filter(self):
-        self._filters.pop(self._filter_column.currentText(), None)
-        self._filters_changed()
-
-    def _clear_filters(self):
-        self._filters.clear()
-        self._filters_changed()
-
-    def _filters_changed(self):
-        self._show_column_filter(self._filter_column.currentText())
-        names = ", ".join(self._filters)
-        self._filter_status.setText(f"Filtered columns  ·  {names}")
-        self._filter_status.setVisible(bool(self._filters))
-        self.refresh()
-
-    def _filter_query(self):
-        clauses, params = [], []
-        for column, (operator, value) in self._filters.items():
-            clause = self.FILTERS[operator].format(column=quote_identifier(column))
-            if "?" in self.FILTERS[operator]:
-                params.append(value)
-            clauses.append(clause)
-        return (" WHERE " + " AND ".join(clauses), params) if clauses else ("", [])
-
-    def _describe_page(self):
-        model = self._grid.model()
-        rows = model.rowCount() if model is not None else 0
-        self._info.setText(f"Page {self._page + 1:,}  ·  {rows:,} displayed")
-
-    def _count_rows(self):
-        self._set_busy(True)
-        self._count.setText("Counting…")
-        where, values = self._filter_query()
-        generation = self._generation
-
-        def count(_progress):
-            if not where:
-                return self._catalog.row_count(self._ref.name)
-            return self._catalog.connection().execute(
-                f"SELECT COUNT(*) FROM {self._table_name}{where}", values
-            ).fetchone()[0]
-
-        def done(total, error):
-            if generation != self._generation:
-                return
-            singular, plural = ("match", "matches") if where else ("row", "rows")
-            self._count.setText(
-                f"Count {plural}" if error else f"{total:,} {singular if total == 1 else plural}"
-            )
-            self._count.setToolTip(str(error) if error else "")
-            self._set_busy(False)
-
-        self._jobs.submit("Counting records", count, done)
-
-    def _show_quality(self):
-        dialog = NullExplorerDialog(self._catalog, self._ref, self, jobs=self._jobs)
-        dialog.exec()
-        dialog.deleteLater()
-
-    def _edit_field(self):
-        dialog = FieldEditDialog(self._catalog, self._ref, self._jobs, self)
-        index = self._grid.currentIndex()
-        if index.isValid():
-            dialog.select_cell(index)
-        dialog.exec()
-        if dialog.changed:
-            self.refresh()
-        dialog.deleteLater()
-
-
-# ── File list ──
-
-class FileExplorer(QWidget):
-    """Panel listing currently opened files.
-
-    Emits ``open_requested`` when the user asks to open a new file, and
-    ``file_opened`` with a :class:`TableRef` when an already-open file is
-    activated (double-clicked).
-    """
-
-    open_requested = Signal()
-    file_opened = Signal(object)
-
-    def __init__(self, catalog: DuckDBCatalog, parent=None) -> None:
-        super().__init__(parent)
-        self._catalog = catalog
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 8, 12)
-        layout.setSpacing(8)
-        open_button = QPushButton("Open CSV…")
-        open_button.clicked.connect(self.open_requested.emit)
-        layout.addWidget(open_button)
-
-        self._view = QTreeView()
-        self._view.setRootIsDecorated(False)
-        self._view.setAlternatingRowColors(True)
-        self._view.setSelectionBehavior(QTreeView.SelectionBehavior.SelectRows)
-        self._model = QStandardItemModel()
-        self._model.setHorizontalHeaderLabels(["Open files"])
-        self._view.setModel(self._model)
-        self._view.doubleClicked.connect(self._on_activated)
-        layout.addWidget(self._view)
-
-        self.status_label = QLabel("No files open")
-        layout.addWidget(self.status_label)
-
-    def add_file(self, ref: TableRef) -> None:
-        """Register an opened file in the explorer list."""
-        item = QStandardItem(Path(ref.source_path).name)
-        item.setToolTip(ref.source_path)
-        item.setData(ref, role=Qt.ItemDataRole.UserRole)
-        item.setEditable(False)
-        self._model.appendRow(item)
-        self._view.scrollTo(self._model.indexFromItem(item))
-        count = self._model.rowCount()
-        self.status_label.setText(f"{count:,} {'file' if count == 1 else 'files'} open")
-
-    def clear(self) -> None:
-        self._model.removeRows(0, self._model.rowCount())
-        self.status_label.setText("No files open")
-
-    def _on_activated(self, index: QModelIndex) -> None:
-        item = self._model.itemFromIndex(index)
-        if item is None:
-            return
-        ref: Optional[TableRef] = item.data(role=Qt.ItemDataRole.UserRole)
-        if ref is not None:
-            self.file_opened.emit(ref)
-
-
-# ── Main window ──
-
-class MainWindow(QMainWindow):
-    def __init__(self) -> None:
-        super().__init__()
-        self.setWindowTitle(f"CSV Explorer v{__version__}")
-        self.resize(1280, 800)
-
-        self._catalog = DuckDBCatalog()
-        self._jobs = Jobs(self)
-        self._refs: list[TableRef] = []
-
-        # ---- toolbar --------------------------------------------------
-        toolbar = QToolBar("Main")
-        toolbar.setMovable(False)
-        self.addToolBar(toolbar)
-
-        open_act = QAction("Open file…", self)
-        open_act.setShortcut(QKeySequence.StandardKey.Open)
-        open_act.triggered.connect(lambda: self._open_file())
-        toolbar.addAction(open_act)
-
-        new_sql_act = QAction("New SQL query", self)
-        new_sql_act.setShortcut(QKeySequence.StandardKey.New)
-        new_sql_act.triggered.connect(self._add_sql_tab)
-        toolbar.addAction(new_sql_act)
-
-        # ---- centre splitter: explorer | tabs -------------------------
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-
-        self.file_explorer = FileExplorer(self._catalog)
-        self.file_explorer.open_requested.connect(self._open_file)
-        self.file_explorer.file_opened.connect(self._show_file)
-        splitter.addWidget(self.file_explorer)
-
-        self.tabs = QTabWidget()
-        self.tabs.setTabsClosable(True)
-        self.tabs.setMovable(True)
-        self.tabs.setDocumentMode(True)
-        self.tabs.tabCloseRequested.connect(self._close_tab)
-        splitter.addWidget(self.tabs)
-
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([240, 1040])
-
-        container = QWidget()
-        container_layout = QVBoxLayout(container)
-        container_layout.setContentsMargins(0, 0, 0, 0)
-        container_layout.addWidget(splitter)
-        self.setCentralWidget(container)
-
-        # ---- status bar ----------------------------------------------
-        self._status = self.statusBar()
-        self._status.showMessage("Ready")
-        self._progress = QProgressBar()
-        self._progress.setFixedWidth(160)
-        self._progress.hide()
-        self._status.addPermanentWidget(self._progress)
-        self._jobs.progress.connect(self._show_progress)
-        self._jobs.idle.connect(self._show_ready)
-
-        # ---- menu bar ------------------------------------------------
-        menu = self.menuBar()
-        file_menu = menu.addMenu("&File")
-        file_menu.addAction(open_act)
-        options_act = QAction("Open with options…", self)
-        options_act.triggered.connect(self._open_with_options)
-        file_menu.addAction(options_act)
-        exit_act = QAction("E&xit", self)
-        exit_act.setShortcut(QKeySequence.StandardKey.Quit)
-        exit_act.triggered.connect(self.close)
-        file_menu.addAction(exit_act)
-
-        # seed one SQL tab
-        self._add_sql_tab()
-
-    # -- file handling --------------------------------------------------
-    def _open_file(self, options=None) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Open CSV / delimited file",
-            "",
-            "Delimited text (*.csv *.tsv *.txt *.psv *.dat);;All files (*)",
-        )
-        if not path:
-            return
-        self._load_file(path, options)
-
-    def _open_with_options(self) -> None:
-        dialog = QDialog(self)
-        dialog.setWindowTitle("CSV format")
-        form = QFormLayout(dialog)
-        delimiter = QComboBox()
-        for label, value in (
-            ("Automatic", None), ("Comma", ","), ("Tab", "\t"), ("Semicolon", ";"),
-            ("Pipe", "|"), ("Double pipe", "||"), ("Pipe tilde pipe", "|~|"),
-        ):
-            delimiter.addItem(label, value)
-        encoding = QComboBox()
-        encoding.addItem("Automatic", None)
-        encoding.addItem("UTF-8", "utf-8")
-        encoding.addItem("Windows-1252", "windows-1252")
-        header = QCheckBox("First row contains column names")
-        header.setChecked(True)
-        form.addRow("Separator", delimiter)
-        form.addRow("Encoding", encoding)
-        form.addRow(header)
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Open | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        form.addRow(buttons)
-        if dialog.exec():
-            self._open_file(OpenOptions(
-                encoding=encoding.currentData(),
-                delimiter=delimiter.currentData(),
-                has_header=header.isChecked(),
-            ))
-        dialog.deleteLater()
-
-    def _load_file(self, path: str, options: OpenOptions | None = None) -> None:
-        def done(ref, error):
-            if error:
-                self._status.showMessage("Open failed")
-                QMessageBox.critical(self, "Open failed", str(error))
-                return
-            if not any(known is ref for known in self._refs):
-                self._refs.append(ref)
-                self.file_explorer.add_file(ref)
-                for index in range(self.tabs.count()):
-                    tab = self.tabs.widget(index)
-                    if isinstance(tab, SqlEditorTab):
-                        tab.add_source(ref)
-            self._show_file(ref)
-            self._show_source_query(ref)
-
-        self._jobs.submit(
-            f"Opening {Path(path).name}",
-            lambda progress: self._catalog.open(path, options=options, progress=progress),
-            done,
-        )
-
-    def _show_progress(self, label, percent):
-        self._status.showMessage(label)
-        self._progress.setRange(0, 0 if percent < 0 else 100)
-        self._progress.setValue(percent)
-        self._progress.show()
-
-    def _show_ready(self):
-        self._progress.hide()
-        self._status.showMessage("Ready")
-
-    def _show_file(self, ref: TableRef) -> None:
-        for index in range(self.tabs.count()):
-            widget = self.tabs.widget(index)
-            if widget.property("table_ref") is ref:
-                self.tabs.setCurrentIndex(index)
-                return
-        view = DataView(self._catalog, ref, self._jobs)
-        view.setProperty("table_ref", ref)
-        label = Path(ref.source_path).name
-        index = self.tabs.addTab(view, label)
-        self.tabs.setTabToolTip(index, ref.source_path)
-        self.tabs.setCurrentIndex(index)
-
-    def _close_tab(self, index: int) -> None:
-        if self._jobs.busy:
-            self._status.showMessage("Finish the current operation before closing.")
-            return
-        widget = self.tabs.widget(index)
-        if widget is not None:
-            self.tabs.removeTab(index)
-            widget.deleteLater()
-
-    # -- SQL ------------------------------------------------------------
-    def _add_sql_tab(self) -> None:
-        active = self.tabs.currentWidget()
-        source = active.source if isinstance(active, SqlEditorTab) else (
-            active.property("table_ref") if active is not None else None
-        )
-        self._create_sql_tab(source or (self._refs[-1] if self._refs else None))
-
-    def _create_sql_tab(self, source):
-        tab = SqlEditorTab(self._catalog, self._jobs, self._refs, source=source)
-        tab.source_updated.connect(self._refresh_source)
-        index = self.tabs.addTab(tab, f"SQL · {source.name}" if source else "SQL")
-        self.tabs.setCurrentIndex(index)
-        tab.setFocus()
-        return tab
-
-    def _show_source_query(self, ref):
-        blank = None
-        for index in range(self.tabs.count()):
-            tab = self.tabs.widget(index)
-            if isinstance(tab, SqlEditorTab):
-                if tab.source is ref:
-                    self.tabs.setCurrentIndex(index)
-                    tab.setFocus()
-                    return
-                if blank is None and tab.is_blank():
-                    blank = tab
-        if blank is None:
-            self._create_sql_tab(ref)
-        else:
-            blank.prepare_source(ref)
-            self.tabs.setTabText(self.tabs.indexOf(blank), f"SQL · {ref.name}")
-            self.tabs.setCurrentWidget(blank)
-            blank.setFocus()
-
-    def _refresh_source(self, ref: TableRef) -> None:
-        for index in range(self.tabs.count()):
-            view = self.tabs.widget(index)
-            if isinstance(view, DataView) and view.property("table_ref") is ref:
-                view.refresh()
-
-    # -- window events --------------------------------------------------
-    def closeEvent(self, event) -> None:  # noqa: ANN001
-        if self._jobs.busy:
-            self._status.showMessage("Finish the current operation before exiting.")
-            event.ignore()
-            return
-        self._jobs.close()
-        self._catalog.close()
-        super().closeEvent(event)
-
-
-# ── Theme ──
-
-DARK_STYLESHEET = """
-QWidget {
-    background-color: #1e1e1e;
-    color: #d4d4d4;
-    selection-background-color: #243f62;
-    selection-color: #ffffff;
-    font-size: 13px;
-}
-QMainWindow {
-    background-color: #1e1e1e;
-}
-QToolBar {
-    background-color: #2d2d2d;
-    border: none;
-    border-bottom: 1px solid #3c3c3c;
-    spacing: 4px;
-    padding: 4px;
-}
-QToolButton {
-    background-color: #2d2d2d;
-    color: #d4d4d4;
-    border: 1px solid #3c3c3c;
-    padding: 4px 10px;
-    min-width: 70px;
-}
-QToolButton:hover {
-    background-color: #3c3c3c;
-    border-color: #569cd6;
-}
-QStatusBar {
-    background-color: #2d2d2d;
-    color: #d4d4d4;
-    border-top: 1px solid #3c3c3c;
-}
-QSplitter::handle {
-    background-color: #3c3c3c;
-}
-QSplitter::handle:horizontal {
-    width: 4px;
-}
-QSplitter::handle:vertical {
-    height: 6px;
-}
-QSplitter::handle:hover {
-    background-color: #4e80bc;
-}
-QMenuBar {
-    background-color: #2d2d2d;
-    color: #d4d4d4;
-    border-bottom: 1px solid #3c3c3c;
-    padding: 2px;
-}
-QMenuBar::item:selected {
-    background-color: #37373d;
-}
-QMenu {
-    background-color: #252526;
-    color: #d4d4d4;
-    border: 1px solid #3c3c3c;
-}
-QMenu::item:selected {
-    background-color: #37373d;
-}
-QTreeView {
-    background-color: #252526;
-    color: #d4d4d4;
-    border: 1px solid #3c3c3c;
-    outline: none;
-}
-QTreeView::item {
-    padding: 4px;
-}
-QTreeView::item:selected {
-    background-color: #37373d;
-}
-QTreeView::branch {
-    background-color: #252526;
-}
-QTabWidget::pane {
-    border: 1px solid #3c3c3c;
-    background-color: #252526;
-}
-QTabBar::tab {
-    background-color: #2d2d2d;
-    color: #d4d4d4;
-    border: 1px solid #3c3c3c;
-    border-bottom: none;
-    padding: 6px 14px;
-    min-width: 80px;
-}
-QTabBar::tab:selected {
-    background-color: #252526;
-    border-bottom: 2px solid #569cd6;
-}
-QTableView {
-    background-color: #252526;
-    alternate-background-color: #20242b;
-    color: #d4d4d4;
-    gridline-color: #3c3c3c;
-    border: 1px solid #3c3c3c;
-    outline: none;
-    selection-background-color: #37373d;
-    selection-color: #ffffff;
-}
-QTableView::item {
-    padding: 3px;
-}
-QTableView::item:selected {
-    background-color: #37373d;
-}
-QHeaderView::section {
-    background-color: #2d2d2d;
-    color: #d4d4d4;
-    border: 1px solid #3c3c3c;
-    border-right: none;
-    border-bottom: none;
-    padding: 5px;
-    font-weight: bold;
-}
-QPlainTextEdit, QLineEdit {
-    background-color: #1e1e1e;
-    color: #d4d4d4;
-    border: 1px solid #3c3c3c;
-    selection-background-color: #365d90;
-    padding: 5px;
-}
-QPushButton {
-    background-color: #2d2d2d;
-    color: #d4d4d4;
-    border: 1px solid #3c3c3c;
-    padding: 4px 14px;
-    min-width: 80px;
-}
-QPushButton:hover {
-    background-color: #3c3c3c;
-    border-color: #569cd6;
-}
-QPushButton:pressed {
-    background-color: #1f1f1f;
-}
-QPushButton#primaryButton:enabled {
-    background-color: #2a5386;
-    border-color: #4e80bc;
-    color: #ffffff;
-}
-QPushButton#primaryButton:hover:enabled {
-    background-color: #3769a2;
-}
-QComboBox {
-    background-color: #2d2d2d;
-    color: #d4d4d4;
-    border: 1px solid #3c3c3c;
-    padding: 3px 8px;
-    min-width: 80px;
-}
-QComboBox QAbstractItemView {
-    background-color: #252526;
-    color: #d4d4d4;
-    selection-background-color: #37373d;
-}
-QAbstractItemView#sqlSuggestions {
-    background-color: #252b35;
-    border: 1px solid #465366;
-    selection-background-color: #365d90;
-    padding: 3px;
-}
-QPushButton:disabled, QToolButton:disabled {
-    color: #858b96;
-    background: #22242a;
-}
-QPushButton:focus, QComboBox:focus, QLineEdit:focus, QPlainTextEdit:focus {
-    border: 1px solid #77aeea;
-}
-QProgressBar {
-    background: #20242b;
-    border: 1px solid #465366;
-    border-radius: 4px;
-    text-align: center;
-    min-height: 14px;
-}
-QProgressBar::chunk {
-    background: #416fac;
-    border-radius: 3px;
-}
-QLabel#datasetTitle {
-    font-size: 19px;
-    font-weight: bold;
-}
-QMessageBox {
-    background-color: #252526;
-    color: #d4d4d4;
-}
-QFileDialog {
-    background-color: #252526;
-    color: #d4d4d4;
-}
-QLabel {
-    color: #d4d4d4;
-    background-color: transparent;
-}
-"""
-
-
-def apply_dark_theme(app: QApplication) -> None:
-    """Apply the dark theme to the given QApplication."""
-    app.setStyle("Fusion")
-    app.setStyleSheet(DARK_STYLESHEET)
-
-
-# ── Application and Windows packaging ──
 
 _ICON = (
     b"AAABAAcAEBAAAAAAIAAMAwAAdgAAABgYAAAAACAAKAUAAIIDAAAgIAAAAAAgADQHAACqCAAAMDAA"
@@ -3070,6 +931,1100 @@ _ICON = (
     b"1PLLaCoadb9CwkmJAByFfmemxcIAPAtg/uheF5MQnoX27DEpMHaGYRiGYRiGYRiGYRiGYRiGYRiG"
     b"YZAF/j92xfvTvkvz8gAAAABJRU5ErkJggg=="
 )
+_ICON_PNG = (
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAANG0lEQVR4nOVbe3BU1Rn/nXPP3fdm"
+    "FxJDEoyKSEAYByo+qC9QR6W+/qiFETVaO7aOTmeqnem0Oo4h7Uz/aKc+WjtTtaUgPiqU8VGnKvhA"
+    "aysUA1IBQR4BSUhIgIRNNrt7X6fznbsLAdnde6OBoN+wudzd7zvnfO/vvBh8QlOT5CsBPmsW0PFZ"
+    "C8MIgNqG6XLlSmAW4DQ3QwJMfrU9SMlmNr0rcJLAzCYpaMxecFk5hDlLpLZ0LrML77c9I8/SBc6R"
+    "DOMlEIODEwscYBwZSOywJTYsnsc2k8qONXa/AmBNUrJmxpzZTasqaidf2GiZuN1Ip6ZZth0wsmnY"
+    "pgHGTqwXSAlwTSAYjkJo3A5Ekxs1gRcP9nT++aV7a7vIZZvnQ4Id2y1YkVYVNmNMNi7KNULTfjmQ"
+    "Sp3RsW0tetq3IptO2Y5tSkm9jwRgDBoXLBCJa8macRQTEE+O7mJgv36mUTyucJqaOJqbnfICkHnf"
+    "YQy3LbafdGzrh9s+Wo6u1g2WY9tc6DpjXGOu5kdEDFQWT8qQjiNty5RgcCrHThATLrwOwXDklY61"
+    "y29d8btr0miSHM3sCCGwoxpic5aAL507XzYufvi5TLrv5vUrFlm5dB/XQ2HOwFRHeRcbkVBwSTOX"
+    "kZoetM654hY9UVW3sqNj/fUX9U/NHO0ObDBxIWjctsh4OpvJ3NXy2pMG4AQ0PUDSxckEjHE4jgXL"
+    "NMxpV9+pJ0aPeWPxHeLaOUskXzpXWYESAj+a+VsX5uY5kt+1fsVCUzEvTj7mCaR0wLkGoQf1T95Z"
+    "bBqmOfvWRcbPiUcSwpEWIF2/n/PHrmggltyy9aMVtXu3rZN6OMpPRuaPtgTLyMjEmDOcKZfeZDDL"
+    "bnjuR5H2piaw5mbmKEnMnA+N/CJYUXlHLjNQ19X6iS1CEU/Mk8uR3/n5HG9LEIEw6+lslf29+8Ii"
+    "HPkJVYpUzaLgAu/Nh00BEFLeuWfrWuk4Ng21bOPEjG07sG3b88ey3Lrk+MpBgjPO2zevkqaZueX6"
+    "J9sj7zUzi3gWqlBgzLntGTnOGOif2tP+GRNC5yS5cmAYJmKxKDTOPOcFYry/f0D9X9O4KmSGGyhz"
+    "aULnB7s+d0zDqBsVrzsXwAeU8cSm+WBopsFgqu1IQUUO1zStNBMMuZyBmZeej+9cNQOm6U2lNJCA"
+    "ztC6qxPPPP8qLMs6fi7BOaVGx8gOsGg8MZ0EMKqnhYtRT7WQG9hgaFDlrW1KLnSghAXQoB3HweSJ"
+    "41F/ahTpAdV+eaCylQPx2JmIx6LYf6AXuq7lawv/oKg80ro1jINMfy9LVtVOpO+27JkuD83wmIOY"
+    "YxqqQdJJqWapoUBAx9KXl6N156Q8A94sQNcZtu1oR+feLgR0HaZheGLgmExxBk1zWfAqRNvIEYux"
+    "wrs4NDgGx3tkomgO7N3bheUr+xAKhz0Xh4QmhIbq2rovUVDSlJ/BzGWR6u0F1zQIQTNgDw2qtHV4"
+    "Div8dk3mb1kmQuEoLrpyNk4b3wBdD/obvvRsuaVagW0Z6GjbhY8+eA+pnv3QA0FlnX5A+MJWac9W"
+    "zF/z3Xmorq1ELguUKxdIM36DXXkaRlUexk9qQHXNWLy+7AWkevdDCN1XTOG+tW+amH7x5aiuq0S6"
+    "zy6rSeJBD5CveuwkHyiJRgXWEu1T3wNpG/FkFDNmXTOkYMq9ozLYloV4Ion6cROQy1BuLU5OgxEC"
+    "6NnXjX88vxgf/ft9JYRSg1RBMgjs2LIJLy9eoJ70XoqGMnY2I1Fzaj0qT6lRCvJjbdwrIrVJpXEo"
+    "HIEeCOSnD6U7YhzIZbPYtX0zujv3lI2xxChpva+3B61bP1VPeveiWRJuOBpT6dkPcF/YPtJNAUgb"
+    "gWAYuq57ptGEQDAYVs/hHNuQBDAUoMjsZ3BqdccnzVBBDIXIy8BcJo7Edb8rHQMG4wx+L0+HIYHw"
+    "S+CatJeqj/AAXQ+41SXjio6qt2KxwLE1RVMoauhJNLalgWul+yIPoz6GVQAsnwb37Gori6sieoBh"
+    "395utWydyw6gfWcbLKt4flcldpAj1XsAQtfVs621DUaOitRyGYfByGV81xvC15RS09CX6sWyZxd4"
+    "pHHL3lg0jK7OPXhx4QIPmQAIBXXE4gls/HgtWlav9lShE100GspnKPnVC4DRRMKRiISDOP+ccZ5G"
+    "pGkMB/uy2LBtDyoTUXx72plwbLeOPzaJhC4YdncexI62bpxZX436mgTMElZT6ItrDJt37EVv3wBt"
+    "kHiOCcKP+ZuWhTGVFfjTw98ri0/pOB4G/rWuEzfd9xQu/tZ4LPjVTUhnAV6EF9sGRkeAR/+2Bg88"
+    "+jLuv/1K3H/z+Tgw4Ob5on2R9kPA9x/6O95fsxV6lOYEcniCoJQSA9nyjTsOFTUMOYMqM/c9nXVp"
+    "eRFt0vJaMMBhmu5CCT3TFtE4avWoaF/56Tj1cVzSIPfilIxq+iMXQYmOtF+MXtLvg2hY/t2lY19+"
+    "TMeiwzccOL7hIPwSyLyvlgPyR9s+7JcUO9wldKlM/Vjg/l7waffpfle6PxevsG85jAKQNFHhDKMS"
+    "3FsWEEA8H5F1oWF0hCMYLJUFOCp0IBzUleDoWaFzIMHLZwENqg+/MhBeEdVansbRmxrAE8+vKo8v"
+    "gYAOfN6RQiQcwO7OHjz6wiqYVvEVdMV0iGHV+t1IVoSxan0rHoOFDGWOYlLL96ULoG1vLwJqlXmY"
+    "KkFdaNjX04+Hn3itLD7LayYUFKitSmB7WzceeOw1pf1i4yPBkAskK0KoTMbw9uotWLZifX4hpXxf"
+    "YyrjqoocnkqQUSFko2pUDPfcfJkvC1jyZgsmnFaN+xtnebYAYv7KCydixtR6zxbwyrsbsat9PwIB"
+    "jyvE8FkKW7aDZEUEP75lhucY8P4nXVj48oeorxmF++fNQNouXQlSDHgMAstWfIwZU8fhvrnnIWV6"
+    "qAQ1oGVTO7bu7EIwSAIYjtkg3PlAz0FvWcCMMvSlc4es58CAU7YSpICXyZlK4/RMmY7qr1wlmAu5"
+    "ffith4Q/dFcIpQZzCI+5k6GC6ZIQiE7TiguAgHAKv/NDNKX7ZPmJ11D2GTmGGZTA+GGmPNGoU1/8"
+    "uGyc8uFsXMUNRyLVn8FAzvRGwwDDtJDpz6jncMuAe0VUW9tCQ+e+FPb39kMIeahiOxbQwC1y6VgI"
+    "V8yYhHMm1KnAWHKvR8UKqIA566Kz1dPNGiUygHIVoD9tq1rD3W0erkJIaIr5ZW99jAd/cAk6DlBI"
+    "J1P9Ym6nIWcyEmeddgpe+E0jKL5lc7SwcbjU/aIAiBGJ2ZdMxo2XT4Zhuu/HolE72NLNTLWVGha+"
+    "uhGtbfuQiIVh+9gbEJ4xVQZwEI+G8NeXPsS4ukrMnX02soabvoopiQZJzNPvlOO9gKKxqfKk/F5s"
+    "9cjdQosENaxYvQuPLHobkVCgpFV+ZavCGmd46A+vYs2Gnbhu5hSMTsSOy1GXo82+Lz2Atz78DEve"
+    "XKeU484FhigAqU5FeVvvp9QWDAgsWb4OL73zP4R9FB5fFZBF5QxbrTiRVXpmnvYQBoUiMeinLNfU"
+    "4rqXNhQkY2F3mps/VXI8gdyclEAzRtK+V81rQifryRbexZaG6QXK7YFQFJwLpmTkAQrB5kQcmVaB"
+    "Ny98P0SheJIIttHrxLoWxmetdI+LCBvrucacUCSmSVq1+JoBbbroeogHw1E6ILOWvusZNd3h7h0b"
+    "yeq3YasejG5O1JwpbcuQQ9lmGqmgDnRahoxX1XFN6PstYA19v3QO6KgskzOboNG5WaEHnq1rOI+K"
+    "6pP7gPAXgMGxbbtu4oUIBqPLnmtkKXWviDF5xFFZM73n6Ugs0VM5toGbRsb5OliBq/2cjFfWsmRV"
+    "nW3lco/Q93TDDIdKYcYkHRt94e6x+8BZU8OMG8hUbMeh6eVIuRUyFKCFUsoYtjXp4ps0ronHn7sr"
+    "tIWuBpDFo9iFicZF1qupnu4b1r35F5PO29O5e7/Hz040kOIoSxjZtDnlsrl6VX1Dy+7tn19SPeUM"
+    "k3y/cGuEDyaiH+jwdGfXhnmJqpqV066+Q5fSMS0jq4LiyWAN7pF8roKeZebMyZfN0cecPmljet/u"
+    "G95rHpdduvHIKzP8KGrZjPlY8bNp6Y51y69PnnLqPy+48V49UV3PjFzaIkG4hx3cTkbWx1WOZeak"
+    "kU1bkYoqdt51d+s1p5/931TXp1e99NMzOprKX5pyQR2hzyPevth60HasX6T2d8fbN69GqmuXNI2s"
+    "PdJukpAAhB7ilOrqJl6AZPVYQ+ihJ/7z7OsPbnvj2txgno6gQzE4fH1Ozvl9x7hodc09Vs6em8v0"
+    "n25kB+jUNWzTXe87UdcHC9UglbehaBLBSBSBULRTBPVXMun+J5bcFd9AeMWY93119qrfdkTHnlpz"
+    "rpSYzjnGSzph7t6iO2HBgXPVexYc2znHumz3wbXP35vsOTx2Sndf8jJ1U5Pk1BhOEqCxKn/3AMxX"
+    "y1KyOUvBJ58CtpLe1Z8RALPUP2zqhhyc4rzA/wE5lKR6oTljwgAAAABJRU5ErkJggg=="
+)
+
+
+def _field_pattern(ref):
+    q, d = re.escape(ref.quote), re.escape(ref.delimiter)
+    return re.compile(rf'(?:{q}(?:{q}{q}|[^{q}])*{q}|(?!{q})[^{d}\r\n]*)')
+
+
+def _records(ref, progress=None):
+    """Yield logical records without promoting text to numbers or dates."""
+    size = max(1, ref.source_version[2])
+    codec = "utf-16" if ref.encoding.startswith("utf-16-") else ref.encoding
+    last_percent = -1
+    old_limit = csv.field_size_limit(_MAX_RECORD)
+    try:
+        with open(ref.source_path, "r", encoding=codec, newline="") as handle:
+            raw = []
+            field_pattern = _field_pattern(ref)
+            reader = csv.reader(
+                _record_lines(handle, raw), delimiter=ref.delimiter, strict=True
+            )
+            for i, fields in enumerate(reader, 1):
+                if fields:
+                    if "" in fields:
+                        record = "".join(raw)
+                        pos = 0
+                        for column, value in enumerate(fields):
+                            match = field_pattern.match(record, pos)
+                            if match is None:
+                                raise ValueError(f"Could not read quoting in record {i:,}.")
+                            end = match.end()
+                            if end == pos and value == "":
+                                fields[column] = None
+                            pos = end + 1
+                    yield i, fields
+                raw.clear()
+                if progress and i % 4096 == 0:
+                    percent = min(99, handle.buffer.tell() * 100 // size)
+                    if percent > last_percent:
+                        last_percent = percent
+                        progress(f"Reading {ref.name}", percent)
+    finally:
+        csv.field_size_limit(old_limit)
+
+
+def _unchanged(ref):
+    if fingerprint(os.stat(ref.source_path)) != ref.source_version:
+        raise ValueError(f"{Path(ref.source_path).name} changed on disk. Open it again.")
+
+
+def _rows(ref, progress=None):
+    _unchanged(ref)
+    records = _records(ref, progress)
+    try:
+        if ref.has_header:
+            next(records, None)
+        for position, fields in records:
+            if len(fields) != len(ref.columns):
+                raise ValueError(f"Record {position:,} has an unexpected field count.")
+            yield tuple(fields)
+    finally:
+        records.close()
+    _unchanged(ref)
+
+
+def _column_names(fields):
+    names = set()
+    columns = []
+    for i, label in enumerate(fields):
+        base = label or f"column{i}"
+        name = base
+        suffix = 1
+        while name.lower() in names:
+            name = f"{base}_{suffix}"
+            suffix += 1
+        names.add(name.lower())
+        columns.append(ColumnInfo(name))
+    return columns
+
+
+def _statements(sql):
+    # Split on complete SQLite statements, including strings containing semicolons.
+    start = 0
+    for match in re.finditer(";", sql):
+        stop = match.end()
+        if sqlite3.complete_statement(sql[start:stop]):
+            yield sql[start:stop]
+            start = stop
+    if _IGNORED.match(sql, start).end() < len(sql):
+        yield sql[start:]
+
+
+class SQLiteCatalog:
+    def __init__(self):
+        self._temp = tempfile.TemporaryDirectory(prefix="csv-explorer-")
+        self._db = sqlite3.connect(
+            Path(self._temp.name) / "session.sqlite", isolation_level=None, cached_statements=0
+        )
+        self._db.execute("PRAGMA temp_store = FILE")
+        self._db.execute("PRAGMA cache_size = -65536")
+        self._db.create_function(
+            "regexp", 2, lambda pattern, value: None if value is None else (
+                re.search(pattern, value) is not None
+            ), deterministic=True
+        )
+        self.sources = {}
+        self._loaded = set()
+        self._counter = 0
+
+    def open(self, path, progress, *, delimiter=None, encoding=None, has_header=True):
+        path = os.path.realpath(path)
+        version = fingerprint(os.stat(path))
+        progress("Detecting CSV format", -1)
+        encoding = detect_encoding(path, encoding).encoding
+        codec = "utf-16" if encoding.startswith("utf-16-") else encoding
+        delimiter = delimiter or detect_delimiter(path, codec).delimiter
+        if len(delimiter) != 1:
+            raise ValueError("Choose a single-character separator in Open with options.")
+        for ref in self.sources.values():
+            if (os.path.normcase(ref.source_path), ref.source_version, ref.delimiter,
+                ref.encoding, ref.has_header) == (
+                os.path.normcase(path), version, delimiter, encoding, has_header
+            ):
+                return ref
+        while True:
+            self._counter += 1
+            name, alias = f"t{self._counter}", f"csv_tbl_{self._counter}"
+            taken = self._db.execute(
+                "SELECT name FROM sqlite_schema WHERE lower(name) IN (?, ?) UNION ALL "
+                "SELECT name FROM sqlite_temp_schema WHERE lower(name) IN (?, ?)",
+                (name, alias, name, alias),
+            ).fetchone()
+            if not taken:
+                break
+        ref = TableRef(name, path, [], version, has_header, delimiter, encoding)
+        records = _records(ref)
+        try:
+            first = next(records, None)
+        finally:
+            records.close()
+        if first is None:
+            raise ValueError("The CSV is empty.")
+        _, fields = first
+        ref.columns = _column_names(fields if has_header else [None] * len(fields))
+        _unchanged(ref)
+        columns = ", ".join(f"{quote_identifier(c.name)} TEXT" for c in ref.columns)
+        self._db.execute(f"CREATE TABLE {name} ({columns})")
+        self._db.execute(f"CREATE VIEW {alias} AS SELECT * FROM {name}")
+        self.sources[name] = ref
+        return ref
+
+    def close(self):
+        self._db.close()
+        self._temp.cleanup()
+
+    def find_source(self, name):
+        name = name.lower()
+        if name.startswith("csv_tbl_"):
+            name = "t" + name.removeprefix("csv_tbl_")
+        return self.sources.get(name)
+
+    def page(self, ref, offset, limit):
+        rows = _rows(ref)
+        try:
+            return _bounded_rows(islice(rows, offset, offset + limit + 1), limit)
+        finally:
+            rows.close()
+
+    def count(self, ref, progress):
+        return sum(1 for _ in _rows(ref, progress))
+
+    def update(self, ref, key_column, key, changes, progress):
+        stage = stage_edit(ref, key_column, key, changes, progress)
+        if stage is None:
+            return False
+        try:
+            _unchanged(ref)
+            progress("Replacing the source file", -1)
+            os.replace(stage, ref.source_path)
+            ref.source_version = fingerprint(os.stat(ref.source_path))
+            self._loaded.discard(ref.name)
+        finally:
+            stage.unlink(missing_ok=True)
+        return True
+
+    def _load(self, ref, progress):
+        _unchanged(ref)
+        if ref.name in self._loaded:
+            return
+        columns = ", ".join("?" for _ in ref.columns)
+        self._db.execute(f"DELETE FROM {ref.name}")
+        progress(f"Preparing {ref.name} for SQL", 0)
+        self._db.execute("BEGIN")
+        try:
+            self._db.executemany(f"INSERT INTO {ref.name} VALUES ({columns})", _rows(ref, progress))
+            self._db.execute("COMMIT")
+        except BaseException:
+            if self._db.in_transaction:
+                self._db.execute("ROLLBACK")
+            raise
+        self._loaded.add(ref.name)
+
+    def _authorize(self, needed, readonly=False):
+        writes = {
+            sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE,
+            sqlite3.SQLITE_DROP_TABLE, sqlite3.SQLITE_DROP_TEMP_TABLE,
+            sqlite3.SQLITE_DROP_VIEW, sqlite3.SQLITE_DROP_TEMP_VIEW,
+            sqlite3.SQLITE_CREATE_TABLE, sqlite3.SQLITE_CREATE_TEMP_TABLE,
+            sqlite3.SQLITE_CREATE_VIEW, sqlite3.SQLITE_CREATE_TEMP_VIEW,
+        }
+
+        def authorize(action, first, second, schema, origin):
+            if action == sqlite3.SQLITE_READ:
+                ref = self.find_source(first or "")
+                if ref:
+                    needed.add(ref.name)
+            protected = (action in writes and self.find_source(first or "")) or (
+                action == sqlite3.SQLITE_ALTER_TABLE and self.find_source(second or "")
+            )
+            if protected or action in (
+                sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH,
+                sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT,
+            ):
+                return sqlite3.SQLITE_DENY
+            if readonly and action not in (
+                sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION,
+                sqlite3.SQLITE_RECURSIVE,
+            ):
+                return sqlite3.SQLITE_DENY
+            if action == sqlite3.SQLITE_PRAGMA and first not in (
+                "table_info", "table_xinfo", "table_list", "index_list",
+            ):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        return authorize
+
+    def _sql(self, sql, params, progress, readonly=False):
+        needed = set()
+        self._db.set_authorizer(self._authorize(needed, readonly))
+        try:
+            start = _IGNORED.match(sql).end()
+            plan = sql if re.match(r"EXPLAIN\b", sql[start:], re.I) else "EXPLAIN " + sql
+            self._db.execute(plan, params).close()
+        finally:
+            self._db.set_authorizer(None)
+        for name in sorted(needed):
+            self._load(self.sources[name], progress)
+        self._db.set_authorizer(self._authorize(set(), readonly))
+        try:
+            return self._db.execute(sql, params)
+        finally:
+            self._db.set_authorizer(None)
+
+    def query(self, sql, progress, params=()):
+        statements = list(_statements(sql))
+        if not statements:
+            raise ValueError("Enter a SQL statement.")
+        if len(statements) == 1 and not params:
+            preview = re.fullmatch(
+                r"\s*SELECT\s+\*\s+FROM\s+(t[0-9]+|csv_tbl_[0-9]+)"
+                r"\s+LIMIT\s+([0-9]{1,18})\s*;?\s*", statements[0], re.I,
+            )
+            if preview and (ref := self.find_source(preview[1])):
+                limit = min(int(preview[2]), PREVIEW_LIMIT + 1)
+                progress(f"Reading {ref.name} preview", -1)
+                rows = _rows(ref)
+                try:
+                    data, more = _bounded_rows(islice(rows, limit), PREVIEW_LIMIT)
+                finally:
+                    rows.close()
+                return [col.name for col in ref.columns], data, more
+        for statement in statements[:-1]:
+            self._sql(statement, (), progress).close()
+        progress("Running SQLite query", -1)
+        with_cursor = self._sql(statements[-1], params, progress)
+        try:
+            columns = [item[0] for item in with_cursor.description or ()]
+            rows, more = fetch_preview(with_cursor, PREVIEW_LIMIT)
+            return columns, rows, more
+        finally:
+            with_cursor.close()
+
+    def export(self, sql, params, destination, progress):
+        statements = list(_statements(sql))
+        if len(statements) != 1:
+            raise ValueError("Choose one SELECT statement to export.")
+        source_paths = {os.path.normcase(ref.source_path) for ref in self.sources.values()}
+        path = Path(destination)
+        if os.path.normcase(os.path.realpath(path)) in source_paths or (
+            path.exists() and any(
+                os.path.samefile(path, ref.source_path)
+                for ref in self.sources.values() if os.path.exists(ref.source_path)
+            )
+        ):
+            raise ValueError("Choose a destination outside the opened source CSVs.")
+        cursor = self._sql(statements[0], params, progress, readonly=True)
+        if cursor.description is None:
+            cursor.close()
+            raise ValueError("Choose a query that returns rows.")
+        progress("Exporting CSV", -1)
+        stage = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", dir=path.parent, delete=False, encoding="utf-8", newline=""
+            ) as handle:
+                stage = Path(handle.name)
+                _write_csv_row(handle, [item[0] for item in cursor.description])
+                count = 0
+                for row in cursor:
+                    _write_csv_row(handle, row)
+                    count += 1
+            os.replace(stage, path)
+            return count
+        finally:
+            cursor.close()
+            if stage:
+                stage.unlink(missing_ok=True)
+
+
+def _write_csv_row(handle, row):
+    parts = []
+    for value in row:
+        if value is None:
+            parts.append("")
+            continue
+        text = str(value)
+        if not text or any(char in text for char in (",", '"', "\r", "\n")):
+            text = '"' + text.replace('"', '""') + '"'
+        parts.append(text)
+    handle.write(",".join(parts) + "\r\n")
+
+
+def _bounded_rows(records, limit):
+    rows = []
+    used = 0
+    for row in records:
+        used += sys.getsizeof(row) + sum(sys.getsizeof(value) for value in row)
+        if len(rows) == limit or (rows and used > PREVIEW_BYTES):
+            return rows, True
+        rows.append(row)
+    return rows, False
+
+
+class ResultGrid(ttk.Frame):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.rows = []
+        self.tree = ttk.Treeview(self, show="headings", selectmode="browse")
+        ybar = ttk.Scrollbar(self, command=self.tree.yview)
+        xbar = ttk.Scrollbar(self, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=ybar.set, xscrollcommand=xbar.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        ybar.grid(row=0, column=1, sticky="ns")
+        xbar.grid(row=1, column=0, sticky="ew")
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(0, weight=1)
+
+    def set_rows(self, columns, rows):
+        self.rows = rows
+        self.tree.delete(*self.tree.get_children())
+        ids = [f"c{i}" for i in range(len(columns))]
+        self.tree.configure(columns=ids)
+        for col, name in zip(ids, columns, strict=True):
+            self.tree.heading(col, text=name)
+            self.tree.column(col, width=155, minwidth=55, stretch=False)
+        for i, row in enumerate(rows):
+            self.tree.insert("", "end", iid=str(i), values=[
+                "NULL" if value is None else str(value)[:512] for value in row
+            ])
+
+
+class SqlInput(ttk.Frame):
+    _keywords = (
+        "SELECT", "FROM", "WHERE", "JOIN", "LEFT JOIN", "GROUP BY", "ORDER BY",
+        "LIMIT", "WITH", "UNION ALL", "COUNT", "UPDATE", "SET", "NULL",
+    )
+
+    def __init__(self, parent, sources, default):
+        super().__init__(parent)
+        self.sources = sources
+        self.default = default
+        self.gutter = tk.Text(
+            self, width=5, padx=4, takefocus=False, borderwidth=0, wrap="none",
+            background="#26354a", foreground="#abbed5", font="TkFixedFont", state="disabled",
+        )
+        self.gutter.grid(row=0, column=0, sticky="ns")
+        self.text = tk.Text(
+            self, undo=True, wrap="none", padx=8, font="TkFixedFont", borderwidth=0,
+            background="#1c2635", foreground="#e5edf8", insertbackground="white",
+            selectbackground="#3b6496",
+        )
+        self.text.grid(row=0, column=1, sticky="nsew")
+        vertical = ttk.Scrollbar(self, command=self.text.yview)
+        horizontal = ttk.Scrollbar(self, orient="horizontal", command=self.text.xview)
+        vertical.grid(row=0, column=2, sticky="ns")
+        horizontal.grid(row=1, column=1, sticky="ew")
+        self.text.configure(xscrollcommand=horizontal.set)
+
+        def scroll(first, last):
+            vertical.set(first, last)
+            self.gutter.yview_moveto(first)
+
+        self.text.configure(yscrollcommand=scroll)
+        self.columnconfigure(1, weight=1)
+        self.rowconfigure(0, weight=1)
+        self.text.tag_configure("keyword", foreground="#8ec3ff")
+        self.text.tag_configure("literal", foreground="#a7d8ac")
+        self.text.tag_configure("comment", foreground="#91a3b9")
+        self.text.bind("<<Modified>>", self._refresh)
+        self.text.bind("<KeyRelease>", self._typed)
+        self.text.bind("<Control-space>", self._force_suggest)
+        self.text.bind("<Return>", self._accept)
+        self.text.bind("<Tab>", self._accept)
+        self.text.bind("<Escape>", lambda event: self._hide())
+        self.text.bind("<Down>", lambda event: self._move_choice(1))
+        self.text.bind("<Up>", lambda event: self._move_choice(-1))
+        self.text.bind("<FocusOut>", lambda event: self.after_idle(self._hide_on_blur))
+        self.popup = None
+        self._prefix = 0
+        self._choices = {}
+        if default:
+            self.text.insert("1.0", f"SELECT *\nFROM {default.name}\nLIMIT 100;")
+            self.text.mark_set("insert", "1.0")
+
+    def statement(self):
+        if self.text.tag_ranges("sel"):
+            return self.text.get("sel.first", "sel.last").strip()
+        return self.text.get("1.0", "end-1c").strip()
+
+    def _refresh(self, _event=None):
+        if not self.text.edit_modified():
+            return
+        self.text.edit_modified(False)
+        source = self.text.get("1.0", "end-1c")
+        lines = source.count("\n") + 1
+        self.gutter.configure(state="normal")
+        self.gutter.delete("1.0", "end")
+        self.gutter.insert("1.0", "\n".join(f"{i:>4}" for i in range(1, lines + 1)))
+        self.gutter.configure(state="disabled")
+        self.gutter.yview_moveto(self.text.yview()[0])
+        for tag in ("keyword", "literal", "comment"):
+            self.text.tag_remove(tag, "1.0", "end")
+        for match in re.finditer(
+            r"(?P<comment>--[^\n]*|/\*[\s\S]*?\*/)|(?P<literal>'(?:[^']|'')*')|"
+            r"(?P<keyword>\b(?:SELECT|FROM|WHERE|JOIN|AS|ORDER|BY|GROUP|LIMIT|"
+            r"AND|OR|WITH|UNION|UPDATE|SET|NULL|COUNT|CREATE|TABLE|INSERT|DELETE)\b)",
+            source, re.IGNORECASE,
+        ):
+            self.text.tag_add(match.lastgroup, f"1.0+{match.start()}c", f"1.0+{match.end()}c")
+
+    def _hide(self):
+        if self.popup is not None:
+            self.popup.destroy()
+            self.popup = None
+
+    def _hide_on_blur(self):
+        if self.focus_get() not in (self.text, getattr(self, "choices", None)):
+            self._hide()
+
+    def _force_suggest(self, _event):
+        self._suggest(True)
+        return "break"
+
+    def _typed(self, event):
+        if event.keysym not in ("Return", "Tab", "Escape") and (
+            (event.char and event.char.isprintable()) or event.keysym == "BackSpace"
+        ):
+            self._suggest(False)
+
+    def _suggest(self, force):
+        line = self.text.get("insert linestart", "insert")
+        prefix = re.search(r'(?:"[^"]*|[\w]+)$', line)
+        word = prefix[0] if prefix else ""
+        context = line[:len(line) - len(word)]
+        table_only = bool(re.search(r"\b(?:FROM|JOIN|UPDATE|INTO)\s+$", context, re.I))
+        qualifier = re.search(r"\b(t\d+)\.$", context, re.I)
+        if not (word or table_only or qualifier or force) or re.search(r"--|'[^']*$", line):
+            self._hide()
+            return
+        choices = {name: name for name in self.sources}
+        if not table_only:
+            sql = self.text.get("1.0", "end-1c")
+            names = re.findall(r'\b(?:FROM|JOIN|UPDATE)\s+"?(t\d+)"?', sql, re.I)
+            if qualifier:
+                names = [qualifier[1]]
+                choices.clear()
+            elif not names and self.default:
+                names = [self.default.name]
+            for name in names:
+                table = self.sources.get(name.lower())
+                if table:
+                    choices.update({col.name: quote_identifier(col.name) for col in table.columns})
+            if not qualifier:
+                choices.update({word: word for word in self._keywords if word not in choices})
+        matches = [key for key in choices if key.lower().startswith(word.lstrip('"').lower())]
+        self._hide()
+        box = self.text.bbox("insert")
+        if not matches or box is None or (len(matches) == 1 and choices[matches[0]] == word):
+            return
+        self._choices = choices
+        self._prefix = len(word)
+        x, y, _, height = box
+        popup = tk.Toplevel(self)
+        popup.overrideredirect(True)
+        popup.geometry(f"+{self.text.winfo_rootx() + x}+{self.text.winfo_rooty() + y + height}")
+        self.popup = popup
+        self.choices = tk.Listbox(popup, height=min(8, len(matches)), exportselection=False)
+        self.choices.pack(fill="both", expand=True)
+        for match in matches:
+            self.choices.insert("end", match)
+        self.choices.selection_set(0)
+        self.choices.bind("<Button-1>", self._pick_choice)
+
+    def _move_choice(self, delta):
+        if self.popup is not None:
+            current = self.choices.curselection()
+            index = max(0, min(self.choices.size() - 1, (current[0] if current else 0) + delta))
+            self.choices.selection_clear(0, "end")
+            self.choices.selection_set(index)
+            self.choices.see(index)
+            return "break"
+
+    def _pick_choice(self, event):
+        self._insert_choice(self.choices.get(self.choices.nearest(event.y)))
+        return "break"
+
+    def _accept(self, _event):
+        if self.popup is not None:
+            current = self.choices.curselection()
+            if current:
+                self._insert_choice(self.choices.get(current[0]))
+                return "break"
+
+    def _insert_choice(self, name):
+        self._hide()
+        self.text.delete(f"insert-{self._prefix}c", "insert")
+        self.text.insert("insert", self._choices[name])
+        self.text.focus_set()
+
+
+class SqlTab(ttk.Frame):
+    def __init__(self, app, source):
+        super().__init__(app.tabs, padding=8)
+        self.app = app
+        self.source = source
+        toolbar = ttk.Frame(self)
+        toolbar.pack(fill="x", pady=(0, 8))
+        ttk.Button(toolbar, text="Run query", command=self.run).pack(side="left")
+        ttk.Button(toolbar, text="Export query CSV", command=self.export).pack(side="left", padx=8)
+        caption = f"{source.name}  |  {Path(source.source_path).name}" if source else "SQLite SQL"
+        ttk.Label(toolbar, text=caption).pack(side="left", padx=8)
+        panels = ttk.Panedwindow(self, orient="vertical")
+        panels.pack(fill="both", expand=True)
+        self.editor = SqlInput(panels, app.sources, source)
+        self.results = ResultGrid(panels)
+        panels.add(self.editor, weight=1)
+        panels.add(self.results, weight=1)
+        self.status = tk.StringVar(value="Ready")
+        ttk.Label(self, textvariable=self.status).pack(anchor="w", pady=(5, 0))
+        self.editor.text.bind("<Control-Return>", self._run_key)
+
+    def _run_key(self, _event):
+        self.run()
+        return "break"
+
+    def run(self):
+        sql = self.editor.statement()
+        if not sql or self.app.busy:
+            return
+        match = target(sql)
+        ref = self.app.catalog.find_source(match[0]) if match else None
+        if ref is not None:
+            try:
+                key_column, key, values = parse_update(sql, match[1], ref.columns)
+            except ValueError as error:
+                messagebox.showerror("CSV update", str(error), parent=self)
+                return
+            if messagebox.askokcancel(
+                "Save CSV update",
+                f"Update {len(values)} field(s) in {Path(ref.source_path).name} "
+                f"where {ref.columns[key_column].name} = {key!r}?",
+                parent=self,
+            ):
+                self.app.save(ref, key_column, key, values, self.status)
+            return
+
+        def done(result):
+            columns, rows, more = result
+            self.results.set_rows(columns, rows)
+            self.status.set(f"{'First ' if more else ''}{len(rows):,} rows displayed")
+
+        self.app.submit(
+            "Running query", lambda progress: self.app.catalog.query(sql, progress), done
+        )
+
+    def export(self):
+        sql = self.editor.statement()
+        if sql:
+            self.app.export(sql, (), self.status)
+
+
+class DataTab(ttk.Frame):
+    def __init__(self, app, ref):
+        super().__init__(app.tabs, padding=8)
+        self.app = app
+        self.ref = ref
+        self.offset = 0
+        self.history = []
+        self.more = False
+        self.total = tk.StringVar(value="")
+        toolbar = ttk.Frame(self)
+        toolbar.pack(fill="x", pady=(0, 8))
+        caption = f"{ref.name}  |  {len(ref.columns)} columns  |  {ref.encoding}"
+        ttk.Label(toolbar, text=caption).pack(side="left")
+        for label, action in (
+            ("Update field", lambda: FieldDialog(app, self)),
+            ("NULL and duplicates", lambda: QualityDialog(app, ref)),
+            ("Count rows", self.count),
+        ):
+            ttk.Button(toolbar, text=label, command=action).pack(side="right", padx=3)
+        ttk.Label(toolbar, textvariable=self.total).pack(side="right")
+        self.grid_view = ResultGrid(self)
+        self.grid_view.pack(fill="both", expand=True)
+        nav = ttk.Frame(self)
+        nav.pack(fill="x", pady=(8, 0))
+        self.size = tk.StringVar(value="1000")
+        ttk.Label(nav, text="Rows per page").pack(side="left")
+        pages = ttk.Combobox(nav, textvariable=self.size, values=(100, 1000, 10000),
+                             state="readonly", width=7)
+        pages.pack(side="left", padx=6)
+        pages.bind("<<ComboboxSelected>>", lambda event: self.reset())
+        self.next_btn = ttk.Button(nav, text="Next", command=self.next)
+        self.next_btn.pack(side="right", padx=3)
+        self.prev_btn = ttk.Button(nav, text="Previous", command=self.previous)
+        self.prev_btn.pack(side="right", padx=3)
+        self.info = tk.StringVar(value="")
+        ttk.Label(nav, textvariable=self.info).pack(side="right", padx=6)
+
+    def count(self):
+        self.app.submit("Counting rows", lambda p: self.app.catalog.count(self.ref, p),
+                        lambda n: self.total.set(f"{n:,} rows"))
+
+    def reset(self):
+        if not self.app.busy:
+            self.load(0, [])
+
+    def next(self):
+        if self.more:
+            self.load(self.offset + len(self.grid_view.rows), [*self.history, self.offset])
+
+    def previous(self):
+        if self.history:
+            self.load(self.history[-1], self.history[:-1])
+
+    def load(self, offset, history):
+        size = int(self.size.get())
+
+        def done(result):
+            rows, self.more = result
+            self.offset, self.history = offset, history
+            self.grid_view.set_rows([c.name for c in self.ref.columns], rows)
+            self.info.set(f"Page {len(history) + 1:,}  |  {len(rows):,} displayed")
+            self.next_btn.state(["!disabled"] if self.more else ["disabled"])
+            self.prev_btn.state(["!disabled"] if history else ["disabled"])
+
+        self.app.submit("Reading CSV page", lambda _: self.app.catalog.page(self.ref, offset, size),
+                        done)
+
+
+def _key_order(ref):
+    return sorted((col.name for col in ref.columns), key=lambda name: (
+        not bool(re.search(r"(id|roll(?:number|no)?)$", re.sub(r"\W|_", "", name), re.I)), name
+    ))
+
+
+class FormatDialog(simpledialog.Dialog):
+    def body(self, frame):
+        ttk.Label(frame, text="Separator").grid(row=0, column=0, sticky="w")
+        self.separator = ttk.Combobox(frame, state="readonly", values=(
+            "Automatic", "Comma", "Tab", "Semicolon", "Pipe", "Caret", "Colon", "Tilde"
+        ))
+        self.separator.current(0)
+        self.separator.grid(row=0, column=1, padx=6, pady=4)
+        ttk.Label(frame, text="Encoding").grid(row=1, column=0, sticky="w")
+        self.encoding = ttk.Combobox(frame, state="readonly", values=(
+            "Automatic", "UTF-8", "Windows-1252",
+        ))
+        self.encoding.current(0)
+        self.encoding.grid(row=1, column=1, padx=6, pady=4)
+        self.header = tk.BooleanVar(value=True)
+        ttk.Checkbutton(frame, text="First row contains column names", variable=self.header).grid(
+            row=2, column=0, columnspan=2, sticky="w"
+        )
+        return self.separator
+
+    def apply(self):
+        self.result = {
+            "delimiter": (None, ",", "\t", ";", "|", "^", ":", "~")[self.separator.current()],
+            "encoding": (None, "utf-8", "windows-1252")[self.encoding.current()],
+            "has_header": self.header.get(),
+        }
+
+
+class FieldDialog(simpledialog.Dialog):
+    def __init__(self, app, tab):
+        if app.busy:
+            return
+        self.ref = tab.ref
+        self.selected = tab.grid_view.tree.selection()
+        self.rows = tab.grid_view.rows
+        super().__init__(app.root, "Update one field")
+        if self.result is not None:
+            key_column, key, column, value = self.result
+            app.save(self.ref, key_column, key, {column: value}, app.status)
+
+    def body(self, frame):
+        names = [col.name for col in self.ref.columns]
+        self.key_column = ttk.Combobox(frame, state="readonly", values=_key_order(self.ref))
+        self.key_column.current(0)
+        self.key = ttk.Entry(frame)
+        self.column = ttk.Combobox(frame, state="readonly", values=names)
+        self.column.current(0)
+        self.value = tk.Text(frame, height=4, width=38)
+        for row, (label, control) in enumerate((
+            ("Key column", self.key_column), ("Exact key", self.key), ("Field", self.column),
+            ("New value", self.value),
+        )):
+            ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", padx=4, pady=4)
+            control.grid(row=row, column=1, sticky="ew", padx=4, pady=4)
+        if self.selected:
+            key = self.rows[int(self.selected[0])][names.index(self.key_column.get())]
+            if key and "\r" not in key and "\n" not in key:
+                self.key.insert(0, key)
+        ttk.Label(frame, text="Saving requires exactly one matching record.").grid(
+            row=4, columnspan=2, pady=4
+        )
+        return self.key
+
+    def buttonbox(self):
+        buttons = ttk.Frame(self)
+        ttk.Button(buttons, text="Save to original", command=self.ok).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Cancel", command=self.cancel).pack(side="left", padx=4)
+        buttons.pack(pady=5)
+
+    def validate(self):
+        if self.key.get():
+            return True
+        messagebox.showerror("Update field", "Enter an exact key value.", parent=self)
+        return False
+
+    def apply(self):
+        names = [col.name for col in self.ref.columns]
+        self.result = (
+            names.index(self.key_column.get()), self.key.get(), self.column.current(),
+            self.value.get("1.0", "end-1c"),
+        )
+
+
+class QualityDialog:
+    def __init__(self, app, ref):
+        if app.busy:
+            return
+        self.app = app
+        self.ref = ref
+        self.last_query = None
+        self.window = tk.Toplevel(app.root)
+        self.window.title("NULL and duplicates")
+        self.window.geometry("920x620")
+        frame = ttk.Frame(self.window, padding=10)
+        frame.pack(fill="both", expand=True)
+        toolbar = ttk.Frame(frame)
+        toolbar.pack(fill="x")
+        self.mode = ttk.Combobox(toolbar, state="readonly",
+                                 values=("Missing values", "Duplicate keys"), width=15)
+        self.mode.current(0)
+        self.mode.pack(side="left", padx=4)
+        ttk.Label(toolbar, text="Key column").pack(side="left")
+        self.key_column = ttk.Combobox(toolbar, state="readonly", values=_key_order(ref))
+        self.key_column.current(0)
+        self.key_column.pack(side="left", padx=4)
+        self.exact = tk.BooleanVar()
+        ttk.Checkbutton(toolbar, text="Exact key value", variable=self.exact).pack(side="left")
+        self.key = ttk.Entry(toolbar)
+        self.key.pack(side="left", padx=4)
+        self.columns = tk.Listbox(frame, selectmode="extended", height=5, exportselection=False)
+        self.columns.pack(fill="x", pady=6)
+        for col in ref.columns:
+            self.columns.insert("end", col.name)
+        self.columns.selection_set(0, "end")
+        options = ttk.Frame(frame)
+        options.pack(fill="x")
+        self.null = tk.BooleanVar(value=True)
+        self.empty = tk.BooleanVar()
+        self.whitespace = tk.BooleanVar()
+        for label, var in (("SQL NULL", self.null), ("Empty text", self.empty),
+                           ("Whitespace", self.whitespace)):
+            ttk.Checkbutton(options, text=label, variable=var).pack(side="left")
+        self.match = ttk.Combobox(options, state="readonly", values=("ANY", "ALL"), width=5)
+        self.match.current(0)
+        self.match.pack(side="left", padx=6)
+        ttk.Button(options, text="Run check", command=self.run).pack(side="left", padx=4)
+        export = ttk.Button(options, text="Export all matches", command=self.export)
+        export.pack(side="left", padx=4)
+        self.result = ResultGrid(frame)
+        self.result.pack(fill="both", expand=True, pady=8)
+        self.status = tk.StringVar()
+        ttk.Label(frame, textvariable=self.status).pack(anchor="w")
+        self.mode.bind("<<ComboboxSelected>>", self._show_missing)
+
+    def _show_missing(self, _event):
+        self.columns.configure(state="normal" if self.mode.current() == 0 else "disabled")
+
+    def run(self):
+        if self.app.busy:
+            return
+        table = quote_identifier(self.ref.name)
+        key = quote_identifier(self.key_column.get())
+        params = (self.key.get(),) if self.exact.get() else ()
+        if self.mode.current() == 1:
+            filtered = f" AND {key} = ?" if params else ""
+            sql = (
+                f"SELECT * FROM {table} WHERE {key} IN "
+                f"(SELECT {key} FROM {table} WHERE {key} IS NOT NULL{filtered} "
+                f"GROUP BY {key} HAVING COUNT(*) > 1)"
+            )
+        else:
+            names = [quote_identifier(self.ref.columns[i].name)
+                     for i in self.columns.curselection()]
+            clauses = []
+            for col in names:
+                conditions = []
+                if self.null.get():
+                    conditions.append(f"{col} IS NULL")
+                if self.empty.get():
+                    conditions.append(f"{col} = ''")
+                if self.whitespace.get():
+                    conditions.append(rf"{col} REGEXP '^\s+$'")
+                if conditions:
+                    clauses.append("(" + " OR ".join(conditions) + ")")
+            if not clauses:
+                self.status.set("Choose at least one column and missing value type.")
+                return
+            join = " OR " if self.match.current() == 0 else " AND "
+            filtered = f" AND {key} = ?" if params else ""
+            if params and key not in names:
+                names.insert(0, key)
+            sql = f"SELECT {', '.join(names)} FROM {table} WHERE ({join.join(clauses)}){filtered}"
+
+        def done(result):
+            if not self.window.winfo_exists():
+                return
+            columns, rows, more = result
+            self.result.set_rows(columns, rows)
+            self.last_query = sql, params
+            self.status.set(f"{'First ' if more else ''}{len(rows):,} matching records")
+
+        self.app.submit("Checking records", lambda p: self.app.catalog.query(sql, p, params), done)
+
+    def export(self):
+        if self.last_query:
+            self.app.export(*self.last_query, self.status, parent=self.window)
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("CSV Explorer")
+        self.root.geometry("1200x770")
+        self.root.minsize(720, 470)
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.icon = tk.PhotoImage(data=_ICON_PNG)
+        self.root.iconphoto(True, self.icon)
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.catalog = self.pool.submit(SQLiteCatalog).result()
+        self.events = queue.SimpleQueue()
+        self.sources = {}
+        self.data_tabs = {}
+        self.sql_tabs = {}
+        self.busy = False
+        self.status = tk.StringVar(value="Ready")
+        self._ui()
+
+    def _ui(self):
+        menubar = tk.Menu(self.root)
+        file_menu = tk.Menu(menubar, tearoff=False)
+        file_menu.add_command(label="Open CSV...", command=self.open, accelerator="Ctrl+O")
+        file_menu.add_command(label="Open with options...", command=lambda: self.open(True))
+        file_menu.add_command(label="New SQL query", command=self.new_sql, accelerator="Ctrl+N")
+        file_menu.add_separator()
+        file_menu.add_command(label="Exit", command=self.close)
+        menubar.add_cascade(label="File", menu=file_menu)
+        self.root.configure(menu=menubar)
+        self.root.bind("<Control-o>", lambda _: self.open())
+        self.root.bind("<Control-n>", lambda _: self.new_sql())
+        top = ttk.Frame(self.root, padding=(10, 8))
+        top.pack(fill="x")
+        ttk.Button(top, text="Open CSV", command=self.open).pack(side="left")
+        ttk.Button(top, text="New SQL query", command=self.new_sql).pack(side="left", padx=8)
+        ttk.Button(top, text="Close tab", command=self.close_tab).pack(side="left")
+        self.tabs = ttk.Notebook(self.root)
+        self.tabs.pack(fill="both", expand=True, padx=10)
+        self.tabs.bind("<<NotebookTabChanged>>", self._dismiss_suggestions)
+        footer = ttk.Frame(self.root, padding=(10, 6))
+        footer.pack(fill="x")
+        ttk.Label(footer, textvariable=self.status).pack(side="left")
+        self.progress = ttk.Progressbar(footer, length=180)
+        self.progress.pack(side="right")
+        self.new_sql()
+
+    def _dismiss_suggestions(self, _event):
+        selected = self.tabs.select()
+        for tab in self.tabs.winfo_children():
+            if isinstance(tab, SqlTab) and str(tab) != selected:
+                tab.editor._hide()
+
+    def _set_progress(self, label, percent):
+        self.status.set(label)
+        mode = "indeterminate" if percent < 0 else "determinate"
+        if self.progress.cget("mode") != mode:
+            self.progress.stop()
+            self.progress.configure(mode=mode)
+            if mode == "indeterminate":
+                self.progress.start(14)
+        if percent >= 0:
+            self.progress.configure(value=percent)
+
+    def submit(self, label, work, done):
+        if self.busy:
+            return
+        self.busy = True
+        self._set_progress(label, -1)
+        future = self.pool.submit(work, lambda name, percent: self.events.put((name, percent)))
+
+        def poll():
+            while not self.events.empty():
+                self._set_progress(*self.events.get_nowait())
+            if not future.done():
+                self.root.after(50, poll)
+                return
+            self.busy = False
+            self.progress.stop()
+            self.progress.configure(mode="determinate", value=0)
+            self.status.set("Ready")
+            try:
+                result = future.result()
+            except Exception as error:
+                self.status.set("Operation failed")
+                messagebox.showerror("CSV Explorer", str(error), parent=self.root)
+            else:
+                done(result)
+
+        self.root.after(50, poll)
+
+    def open(self, with_options=False):
+        if self.busy:
+            return
+        path = filedialog.askopenfilename(
+            parent=self.root, title="Open CSV or delimited file",
+            filetypes=[("Delimited text", "*.csv *.tsv *.txt *.psv *.dat"), ("All files", "*")],
+        )
+        if not path:
+            return
+        options = {}
+        if with_options:
+            options = FormatDialog(self.root, "CSV format").result
+            if options is None:
+                return
+        self.submit("Opening CSV", lambda p: self.catalog.open(path, p, **options), self.show_file)
+
+    def show_file(self, ref):
+        self.sources[ref.name] = ref
+        if ref.name not in self.data_tabs:
+            data = DataTab(self, ref)
+            self.data_tabs[ref.name] = data
+            self.tabs.add(data, text=Path(ref.source_path).name)
+            data.reset()
+        if ref.name in self.sql_tabs:
+            tab = self.sql_tabs[ref.name]
+            self.tabs.select(tab)
+            tab.editor.text.focus_set()
+        else:
+            self.new_sql(ref)
+
+    def new_sql(self, source=None):
+        if source is None and self.tabs.select():
+            current = self.root.nametowidget(self.tabs.select())
+            source = current.ref if isinstance(current, DataTab) else current.source
+        tab = SqlTab(self, source)
+        self.tabs.add(tab, text=f"SQL {source.name}" if source else "SQL")
+        self.tabs.select(tab)
+        tab.editor.text.focus_set()
+        if source is not None:
+            self.sql_tabs.setdefault(source.name, tab)
+        return tab
+
+    def close_tab(self):
+        if self.busy or not self.tabs.select():
+            return
+        tab = self.root.nametowidget(self.tabs.select())
+        if isinstance(tab, DataTab):
+            self.data_tabs.pop(tab.ref.name, None)
+        elif tab.source is not None and self.sql_tabs.get(tab.source.name) is tab:
+            self.sql_tabs.pop(tab.source.name)
+        tab.destroy()
+
+    def save(self, ref, key_column, key, values, status):
+        def done(changed):
+            status.set(f"Saved one record in {ref.name}" if changed else "Values already match")
+            if changed and ref.name in self.data_tabs:
+                self.data_tabs[ref.name].reset()
+
+        self.submit("Preparing CSV update", lambda p: self.catalog.update(
+            ref, key_column, key, values, p
+        ), done)
+
+    def export(self, sql, params, status, parent=None):
+        if self.busy:
+            return
+        path = filedialog.asksaveasfilename(
+            parent=parent or self.root, defaultextension=".csv", filetypes=[("CSV", "*.csv")]
+        )
+        if path:
+            self.submit("Exporting CSV", lambda p: self.catalog.export(sql, params, path, p),
+                        lambda count: status.set(f"Exported {count:,} rows"))
+
+    def close(self):
+        if self.busy:
+            self.status.set("Finish the current operation before closing.")
+            return
+        self.pool.submit(self.catalog.close).result()
+        self.pool.shutdown()
+        self.root.destroy()
 
 
 def build_executable():
@@ -3081,33 +2036,22 @@ def build_executable():
     with tempfile.TemporaryDirectory(prefix="csv-explorer-icon-") as directory:
         icon = Path(directory) / "csv_explorer.ico"
         icon.write_bytes(base64.b64decode(_ICON))
-        command = [
+        subprocess.run([
             sys.executable, "-m", "PyInstaller", "--noconfirm", "--onefile", "--windowed",
             "--name", "CSV Explorer", "--distpath", str(output),
-            "--specpath", str(root / "build"), "--icon", str(icon),
-        ]
-        for package in ("pyarrow", "pandas", "numpy", "IPython", "matplotlib", "PyQt5", "PyQt6"):
-            command.extend(("--exclude-module", package))
-        subprocess.run([*command, str(entry)], cwd=root, check=True)
+            "--specpath", str(root / "build"), "--icon", str(icon), str(entry),
+        ], cwd=root, check=True)
     print(output / "CSV Explorer.exe")
 
 
 def main():
     if sys.argv[1:] == ["--build-exe"] and not getattr(sys, "frozen", False):
         build_executable()
-        return 0
-
-    app = QApplication(sys.argv)
-    app.setApplicationName("CSV Explorer")
-    app.setApplicationVersion(__version__)
-    icon = QPixmap()
-    icon.loadFromData(base64.b64decode(_ICON), "ICO")
-    app.setWindowIcon(QIcon(icon))
-    apply_dark_theme(app)
-    window = MainWindow()
-    window.show()
-    return app.exec()
+        return
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

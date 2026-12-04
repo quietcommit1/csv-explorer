@@ -1,2 +1,1 @@
-PySide6-Essentials>=6.5,<7
-duckdb>=1.4,<3
+# Runtime uses the Python standard library. No pip dependencies.
