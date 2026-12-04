@@ -54,10 +54,11 @@ Tk, and SQLite for compatible Windows machines.
 - Use **Export query CSV** to write the full output of one selected or entered
   `SELECT` statement to a separate file. The grid displays up to 1,000 query
   results and may show fewer for wide rows.
-- In the data grid or query results, click a cell and press **Ctrl+C** to
-  copy its full text. Select multiple rows with Ctrl or Shift and press
-  **Ctrl+C** to copy them as tab-separated text. Right-click the grid for
-  **Copy cell**, **Copy selected rows**, or **Copy rows with headers**.
+- In the data grid or query results, click to select one cell. Move the
+  selection with the arrow keys and press **Ctrl+C** to copy the cell's
+  full text. Use Ctrl-click or Shift-click to select rows and **Ctrl+C** to
+  copy them as tab-separated text. Right-click for **Copy cell**, **Copy
+  selected rows**, or **Copy rows with headers**.
 
 ## SQLite examples
 

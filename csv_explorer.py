@@ -1714,63 +1714,198 @@ def apply_workspace_theme(root):
 
 
 class ResultGrid(ttk.Frame):
+    SHIFT_MASK = 0x1
+    CONTROL_MASK = 0x4
+
     def __init__(self, parent):
         super().__init__(parent)
         self.rows = []
         self.columns = []
         self.cell = None
+        self.menu_cell = None
+        self.anchor_row = None
+        self._redraw = None
         self.tree = ttk.Treeview(self, show="headings", selectmode="extended")
         self.tree.tag_configure("alternate", background="#f4f7fc")
+        self.cell_outline = tk.Label(
+            self.tree, anchor="w", padx=3, pady=0, borderwidth=0, highlightthickness=2,
+            highlightbackground="#2661bc", background="#e9f2ff", foreground="#173e75",
+            font=ttk.Style(self.tree).lookup("Treeview", "font", default="TkDefaultFont"),
+        )
         ybar = ttk.Scrollbar(self, command=self.tree.yview)
         xbar = ttk.Scrollbar(self, orient="horizontal", command=self.tree.xview)
-        self.tree.configure(yscrollcommand=ybar.set, xscrollcommand=xbar.set)
+
+        def scrollbar_changed(bar, first, last):
+            bar.set(first, last)
+            self._schedule_outline()
+
+        self.tree.configure(
+            yscrollcommand=lambda first, last: scrollbar_changed(ybar, first, last),
+            xscrollcommand=lambda first, last: scrollbar_changed(xbar, first, last),
+        )
         self.tree.grid(row=0, column=0, sticky="nsew")
         ybar.grid(row=0, column=1, sticky="ns")
         xbar.grid(row=1, column=0, sticky="ew")
         self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=1)
         self.menu = tk.Menu(self.tree, tearoff=False)
-        self.menu.add_command(label="Copy cell", command=self._copy_cell)
+        self.menu.add_command(label="Copy cell", command=self._copy_menu_cell)
         self.menu.add_command(label="Copy selected rows", command=self._copy_rows)
         self.menu.add_command(
             label="Copy rows with headers", command=lambda: self._copy_rows(headers=True)
         )
-        self.tree.bind("<Button-1>", self._remember_cell)
-        self.tree.bind("<Button-3>", self._context_menu)
+        for widget in (self.tree, self.cell_outline):
+            widget.bind("<Button-1>", self._click_cell)
+            widget.bind("<Button-3>", self._context_menu)
+        for event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.cell_outline.bind(
+                event, lambda e, sequence=event: self._forward_scroll(e, sequence)
+            )
+        for event in ("<Configure>", "<B1-Motion>", "<ButtonRelease-1>"):
+            self.tree.bind(event, lambda _: self._schedule_outline(), add="+")
+        for key, movement in (("Left", (0, -1)), ("Right", (0, 1)),
+                              ("Up", (-1, 0)), ("Down", (1, 0))):
+            self.tree.bind(f"<{key}>", lambda _, move=movement: self._move_cell(*move))
         self.tree.bind("<Shift-F10>", self._keyboard_menu)
-        self.tree.bind("<<Copy>>", self._copy_active)
-        self.tree.bind("<Control-c>", self._copy_active)
         self.tree.bind("<Control-a>", self._select_all)
+        self.tree.bind("<Control-c>", self._copy_active)
+        self.tree.bind("<<Copy>>", self._copy_active)
         if sys.platform == "darwin":
             self.tree.bind("<Command-c>", self._copy_active)
-            self.tree.bind("<Command-a>", self._select_all)
+        self.bind("<Destroy>", self._destroy_grid, add="+")
 
-    def _remember_cell(self, event):
+    @staticmethod
+    def _display_value(value):
+        return "NULL" if value is None else str(value)[:512]
+
+    def _pointer_cell(self, event):
+        x = event.x_root - self.tree.winfo_rootx()
+        y = event.y_root - self.tree.winfo_rooty()
+        if self.tree.identify_region(x, y) != "cell":
+            return None
+        row = self.tree.identify_row(y)
+        column = self.tree.identify_column(x)
+        return (row, int(column[1:]) - 1) if row and column else None
+
+    def _click_cell(self, event):
+        cell = self._pointer_cell(event)
+        if cell is None:
+            return None
+        row, column = cell
+        if event.state & self.SHIFT_MASK:
+            self.anchor_row = self.anchor_row or row
+            anchor = int(self.anchor_row)
+            first, last = sorted((anchor, int(row)))
+            self._set_row_selection([str(index) for index in range(first, last + 1)], row)
+        elif event.state & self.CONTROL_MASK:
+            selected = set(self.tree.selection())
+            if self.cell:
+                selected.add(self.cell[0])
+            if row in selected:
+                selected.remove(row)
+            else:
+                selected.add(row)
+            self._set_row_selection(list(selected), row)
+            self.anchor_row = row
+        else:
+            self._select_cell(row, column)
+        self.tree.focus_set()
+        return "break"
+
+    def _set_row_selection(self, selected, focus):
         self.cell = None
-        if self.tree.identify_region(event.x, event.y) == "cell":
-            row = self.tree.identify_row(event.y)
-            column = self.tree.identify_column(event.x)
-            if row and column:
-                self.cell = row, int(column[1:]) - 1
+        self.menu_cell = None
+        self.cell_outline.place_forget()
+        self.tree.selection_set(selected)
+        if focus:
+            self.tree.focus(focus)
+
+    def _select_cell(self, row, column):
+        self.tree.selection_set(())
+        self.tree.focus(row)
+        self.anchor_row = row
+        self.cell = row, column
+        self.menu_cell = None
+        self._schedule_outline()
+
+    def _schedule_outline(self):
+        if self._redraw is None and self.winfo_exists():
+            self._redraw = self.after_idle(self._draw_outline)
+
+    def _draw_outline(self):
+        self._redraw = None
+        if self.cell is None:
+            self.cell_outline.place_forget()
+            return
+        row, column = self.cell
+        box = self.tree.bbox(row, f"c{column}")
+        if not box or box[0] >= self.tree.winfo_width() or box[0] + box[2] <= 0:
+            self.cell_outline.place_forget()
+            return
+        self.cell_outline.configure(text=self._display_value(self.rows[int(row)][column]))
+        self.cell_outline.place(x=box[0], y=box[1], width=box[2], height=box[3])
+        self.cell_outline.lift()
+
+    def _destroy_grid(self, event):
+        if event.widget is self and self._redraw is not None:
+            self.after_cancel(self._redraw)
+            self._redraw = None
+
+    def _forward_scroll(self, event, sequence):
+        options = {"delta": event.delta} if sequence == "<MouseWheel>" else {}
+        self.tree.event_generate(sequence, **options)
+        return "break"
+
+    def _move_cell(self, row_delta, column_delta):
+        if self.cell is None:
+            return None
+        row, column = self.cell
+        next_row = str(max(0, min(len(self.rows) - 1, int(row) + row_delta)))
+        next_column = max(0, min(len(self.columns) - 1, column + column_delta))
+        self._select_cell(next_row, next_column)
+        self.tree.see(next_row)
+        if next_column != column:
+            self._scroll_to_column(next_column)
+        return "break"
+
+    def _scroll_to_column(self, column):
+        widths = [self.tree.column(f"c{i}", "width") for i in range(len(self.columns))]
+        total = sum(widths)
+        first, last = self.tree.xview()
+        left, right = first * total, last * total
+        start = sum(widths[:column])
+        end = start + widths[column]
+        if start < left:
+            self.tree.xview_moveto(start / total)
+        elif end > right:
+            self.tree.xview_moveto(min(start, end - (right - left)) / total)
 
     def _context_menu(self, event):
-        self._remember_cell(event)
-        if self.cell:
-            row, _ = self.cell
+        cell = self._pointer_cell(event)
+        if cell:
+            row, column = cell
             if row not in self.tree.selection():
-                self.tree.selection_set(row)
-            self.tree.focus(row)
+                self._select_cell(row, column)
+            self.menu_cell = cell
             self.tree.focus_set()
+        else:
+            self.menu_cell = self.cell
         return self._show_menu(event.x_root, event.y_root)
 
     def _keyboard_menu(self, _event):
+        self.menu_cell = self.cell
         return self._show_menu(self.tree.winfo_rootx() + 20, self.tree.winfo_rooty() + 20)
 
+    def _selected_rows(self):
+        selected = sorted(map(int, self.tree.selection()))
+        if not selected and self.cell is not None:
+            selected = [int(self.cell[0])]
+        return selected
+
     def _show_menu(self, x, y):
-        if not self.tree.selection():
+        if not self._selected_rows():
             return "break"
-        cell_allowed = bool(self.cell and self.cell[0] in self.tree.selection())
-        self.menu.entryconfigure(0, state="normal" if cell_allowed else "disabled")
+        self.menu.entryconfigure(0, state="normal" if self.menu_cell else "disabled")
         try:
             self.menu.tk_popup(x, y)
         finally:
@@ -1778,25 +1913,27 @@ class ResultGrid(ttk.Frame):
         return "break"
 
     def _select_all(self, _event):
-        self.tree.selection_set(self.tree.get_children())
+        self._set_row_selection(self.tree.get_children(), self.tree.focus())
         return "break"
 
     def _copy_active(self, _event):
-        selected = self.tree.selection()
-        if len(selected) == 1 and self.cell and self.cell[0] == selected[0]:
-            self._copy_cell()
+        if self.cell:
+            self._copy_cell(self.cell)
         else:
             self._copy_rows()
         return "break"
 
-    def _copy_cell(self):
-        if self.cell and self.cell[0] in self.tree.selection():
-            row, column = self.cell
-            value = self.rows[int(row)][column]
-            self._copy_text("" if value is None else str(value))
+    def _copy_menu_cell(self):
+        if cell := self.menu_cell or self.cell:
+            self._copy_cell(cell)
+
+    def _copy_cell(self, cell):
+        row, column = cell
+        value = self.rows[int(row)][column]
+        self._copy_text("" if value is None else str(value))
 
     def _copy_rows(self, *, headers=False):
-        selected = sorted(map(int, self.tree.selection()))
+        selected = self._selected_rows()
         if not selected:
             return
         buffer = StringIO(newline="")
@@ -1804,14 +1941,15 @@ class ResultGrid(ttk.Frame):
         if headers:
             writer.writerow(self.columns)
         writer.writerows(self.rows[index] for index in selected)
-        self._copy_text(buffer.getvalue().removesuffix("\r\n"))
+        self._copy_text(buffer.getvalue().removesuffix(writer.dialect.lineterminator))
 
     def _copy_text(self, text):
         self.clipboard_clear()
         self.clipboard_append(text)
 
     def set_rows(self, columns, rows):
-        self.cell = None
+        self._set_row_selection((), None)
+        self.anchor_row = None
         self.columns = columns
         self.rows = rows
         self.tree.delete(*self.tree.get_children())
@@ -1822,7 +1960,7 @@ class ResultGrid(ttk.Frame):
             self.tree.column(col, width=155, minwidth=55, stretch=False)
         for i, row in enumerate(rows):
             self.tree.insert("", "end", iid=str(i), tags=("alternate",) if i % 2 else (), values=[
-                "NULL" if value is None else str(value)[:512] for value in row
+                self._display_value(value) for value in row
             ])
 
 
@@ -2285,7 +2423,8 @@ class FieldDialog(simpledialog.Dialog):
         if app.busy:
             return
         self.ref = tab.ref
-        self.selected = tab.grid_view.tree.selection()
+        self.selected = tab.grid_view._selected_rows()
+        self.selected_column = tab.grid_view.cell[1] if tab.grid_view.cell else None
         self.rows = tab.grid_view.rows
         super().__init__(app.root, "Update one field")
         if self.result is not None:
@@ -2298,7 +2437,7 @@ class FieldDialog(simpledialog.Dialog):
         self.key_column.current(0)
         self.key = ttk.Entry(frame)
         self.column = ttk.Combobox(frame, state="readonly", values=names)
-        self.column.current(0)
+        self.column.current(self.selected_column or 0)
         self.value = tk.Text(frame, height=4, width=38)
         for row, (label, control) in enumerate((
             ("Key column", self.key_column), ("Exact key", self.key), ("Field", self.column),
@@ -2307,7 +2446,7 @@ class FieldDialog(simpledialog.Dialog):
             ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", padx=4, pady=4)
             control.grid(row=row, column=1, sticky="ew", padx=4, pady=4)
         if len(self.selected) == 1:
-            key = self.rows[int(self.selected[0])][names.index(self.key_column.get())]
+            key = self.rows[self.selected[0]][names.index(self.key_column.get())]
             if key and "\r" not in key and "\n" not in key:
                 self.key.insert(0, key)
         ttk.Label(frame, text="Saving requires exactly one matching record.").grid(
