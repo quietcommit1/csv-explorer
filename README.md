@@ -120,6 +120,12 @@ To export this example, select only the last `SELECT` and click
   whitespace. For **Duplicate values**, select one column to find repeated
   non-NULL values. The dialog shows elapsed time and can export all matches.
   Use a SQL `WHERE` clause to filter for an exact value.
+- If a missing-value scan finds records with a different field count, it
+  skips those records and reports the total skipped and the first affected
+  record, including the expected and actual field counts. The preview and
+  export include matches from correctly shaped records. Record numbers count
+  the header and treat quoted multiline records as one record. SQL queries
+  and saves require a consistent field count.
 - **Update field** edits one field for an exact key. In SQL you can update
   multiple fields in the same record using quoted values or `NULL`.
   An exact key must match one record. Confirm the save to replace the source.

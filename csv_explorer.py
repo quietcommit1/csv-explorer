@@ -329,7 +329,8 @@ def stage_edit(
                         if fields:
                             if len(fields) != len(ref.columns):
                                 raise ValueError(
-                                    f"Record {number:,} has an unexpected field count."
+                                    f"Record {number:,} has {len(fields):,} fields. "
+                                    f"Expected {len(ref.columns):,}."
                                 )
                             if header:
                                 header = False
@@ -1092,19 +1093,89 @@ def _unchanged(ref):
         raise ValueError(f"{Path(ref.source_path).name} changed on disk. Open it again.")
 
 
-def _rows(ref, progress=None):
+def _rows(ref, progress=None, *, on_width_error=None):
     _unchanged(ref)
+    expected = len(ref.columns)
     records = _records(ref, progress)
     try:
         if ref.has_header:
             next(records, None)
         for position, fields in records:
-            if len(fields) != len(ref.columns):
-                raise ValueError(f"Record {position:,} has an unexpected field count.")
+            if len(fields) != expected:
+                if on_width_error is None:
+                    raise ValueError(
+                        f"Record {position:,} has {len(fields):,} fields. Expected {expected:,}."
+                    )
+                on_width_error(position, expected, len(fields))
+                continue
             yield tuple(fields)
     finally:
         records.close()
     _unchanged(ref)
+
+
+@dataclass(frozen=True)
+class MissingCheck:
+    indices: tuple[int, ...]
+    include_null: bool
+    include_empty: bool
+    include_whitespace: bool
+    match_all: bool
+
+
+@dataclass
+class MissingScan:
+    matches: int = 0
+    skipped: int = 0
+    first_skipped: tuple[int, int, int] | None = None
+
+    def skip_record(self, position, expected, actual):
+        self.skipped += 1
+        if self.first_skipped is None:
+            self.first_skipped = position, expected, actual
+
+    def notice(self):
+        if self.first_skipped is None:
+            return ""
+        position, expected, actual = self.first_skipped
+        records = "record" if self.skipped == 1 else "records"
+        return (
+            f"Skipped {self.skipped:,} {records} with a different field count. "
+            f"Record {position:,} was the first (expected {expected:,} fields, found {actual:,})."
+        )
+
+
+def _missing_rows(ref, check, scan, progress):
+    def matches(value):
+        return (
+            (check.include_null and value is None)
+            or (check.include_empty and value == "")
+            or (check.include_whitespace and value is not None and value.isspace())
+        )
+
+    combine = all if check.match_all else any
+    records = _rows(ref, progress, on_width_error=scan.skip_record)
+    try:
+        for record in records:
+            selected = tuple(record[index] for index in check.indices)
+            if combine(map(matches, selected)):
+                scan.matches += 1
+                yield selected
+    finally:
+        records.close()
+
+
+def preview_missing(ref, check, progress):
+    scan = MissingScan()
+    records = _missing_rows(ref, check, scan, progress)
+    try:
+        rows, more = _bounded_rows(records, PREVIEW_LIMIT)
+        if more:
+            for _ in records:
+                pass
+    finally:
+        records.close()
+    return [ref.columns[i].name for i in check.indices], rows, more, scan
 
 
 def _column_names(fields):
@@ -1339,12 +1410,9 @@ class SQLiteCatalog:
         finally:
             with_cursor.close()
 
-    def export(self, sql, params, destination, progress):
-        statements = list(_statements(sql))
-        if len(statements) != 1:
-            raise ValueError("Choose one SELECT statement to export.")
-        source_paths = {os.path.normcase(ref.source_path) for ref in self.sources.values()}
+    def _export_path(self, destination):
         path = Path(destination)
+        source_paths = {os.path.normcase(ref.source_path) for ref in self.sources.values()}
         if os.path.normcase(os.path.realpath(path)) in source_paths or (
             path.exists() and any(
                 os.path.samefile(path, ref.source_path)
@@ -1352,26 +1420,47 @@ class SQLiteCatalog:
             )
         ):
             raise ValueError("Choose a destination outside the opened source CSVs.")
+        return path
+
+    def export(self, sql, params, destination, progress):
+        statements = list(_statements(sql))
+        if len(statements) != 1:
+            raise ValueError("Choose one SELECT statement to export.")
+        path = self._export_path(destination)
         cursor = self._sql(statements[0], params, progress, readonly=True)
-        if cursor.description is None:
+        try:
+            if cursor.description is None:
+                raise ValueError("Choose a query that returns rows.")
+            progress("Exporting CSV", -1)
+            return self._write_export(path, [item[0] for item in cursor.description], cursor)
+        finally:
             cursor.close()
-            raise ValueError("Choose a query that returns rows.")
-        progress("Exporting CSV", -1)
+
+    def export_missing(self, ref, check, destination, progress):
+        path = self._export_path(destination)
+        scan = MissingScan()
+        records = _missing_rows(ref, check, scan, progress)
+        try:
+            self._write_export(path, [ref.columns[i].name for i in check.indices], records)
+        finally:
+            records.close()
+        return scan
+
+    def _write_export(self, path, columns, rows):
         stage = None
         try:
             with tempfile.NamedTemporaryFile(
                 mode="w", dir=path.parent, delete=False, encoding="utf-8", newline=""
             ) as handle:
                 stage = Path(handle.name)
-                _write_csv_row(handle, [item[0] for item in cursor.description])
+                _write_csv_row(handle, columns)
                 count = 0
-                for row in cursor:
+                for row in rows:
                     _write_csv_row(handle, row)
                     count += 1
-            os.replace(stage, path)
+            os.replace(stage, self._export_path(path))
             return count
         finally:
-            cursor.close()
             if stage:
                 stage.unlink(missing_ok=True)
 
@@ -1977,7 +2066,7 @@ class QualityDialog:
     def __init__(self, app, ref):
         self.app = app
         self.ref = ref
-        self.last_query = None
+        self.export_action = None
         self.running = False
         self.window = tk.Toplevel(app.root)
         self.window.title("NULL and duplicates")
@@ -2053,6 +2142,8 @@ class QualityDialog:
         self.activity = OperationProgress(frame, before=self.result)
         self.status = tk.StringVar()
         ttk.Label(frame, textvariable=self.status).pack(anchor="w")
+        self.notice = tk.StringVar()
+        ttk.Label(frame, textvariable=self.notice, wraplength=740).pack(anchor="w")
 
     def _select_all(self):
         self.columns.selection_set(0, "end")
@@ -2065,11 +2156,12 @@ class QualityDialog:
         self._clear_results()
 
     def _clear_results(self):
-        self.last_query = None
+        self.export_action = None
         self.export_button.state(["disabled"])
         self.result.set_rows([], [])
         self.activity.pack_forget()
         self.status.set("")
+        self.notice.set("")
 
     def _sync_match(self):
         enabled = not self.running and len(self.columns.curselection()) > 1
@@ -2098,7 +2190,7 @@ class QualityDialog:
         controls = (*self.mode_buttons, *self.missing_controls, self.run_button, self.select_all)
         for control in controls:
             control.state(["disabled" if running else "!disabled"])
-        self.export_button.state(["disabled" if running or not self.last_query else "!disabled"])
+        self.export_button.state(["disabled" if running or not self.export_action else "!disabled"])
         self._sync_match()
 
     def run(self):
@@ -2120,44 +2212,63 @@ class QualityDialog:
                 f"(SELECT {column} FROM {table} WHERE {column} IS NOT NULL "
                 f"GROUP BY {column} HAVING COUNT(*) > 1)"
             )
+
+            def work(progress):
+                return (*self.app.catalog.query(sql, progress), None)
+
+            def export(destination, progress):
+                return self.app.catalog.export(sql, (), destination, progress)
         else:
-            checks = [condition for enabled, condition in (
-                (self.null.get(), "{} IS NULL"),
-                (self.empty.get(), "{} = ''"),
-                (self.whitespace.get(), r"{} REGEXP '^\s+$'"),
-            ) if enabled]
-            if not checks:
+            checks = (self.null.get(), self.empty.get(), self.whitespace.get())
+            if not any(checks):
                 self.status.set("Choose a missing value type to check.")
                 return
             if len(columns) == 1:
                 activity_label = f"Checking {columns[0]} for missing values"
             else:
                 activity_label = f"Checking {len(columns)} columns for missing values"
-            join = " OR " if self.match.current() == 0 else " AND "
-            where = join.join(
-                "(" + " OR ".join(condition.format(col) for condition in checks) + ")"
-                for col in names
-            )
-            sql = f"SELECT {', '.join(names)} FROM {table} WHERE {where}"
+            check = MissingCheck(selection, *checks, match_all=self.match.current() == 1)
+
+            def work(progress):
+                return preview_missing(self.ref, check, progress)
+
+            def export(destination, progress):
+                return self.app.catalog.export_missing(self.ref, check, destination, progress)
 
         def done(result):
             if not self.window.winfo_exists():
                 return
-            headings, rows, more = result
+            headings, rows, more, scan = result
             self.result.set_rows(headings, rows)
-            self.last_query = sql
-            self.status.set(f"{'First ' if more else ''}{len(rows):,} matching records")
+            self.export_action = export
+            if scan is None:
+                self.status.set(f"{'First ' if more else ''}{len(rows):,} matching records")
+            else:
+                suffix = f" (showing {len(rows):,})" if more else ""
+                records = "record" if scan.matches == 1 else "records"
+                self.status.set(f"{scan.matches:,} matching {records}{suffix}")
+                self.notice.set(scan.notice())
 
         self._clear_results()
         self._set_running(True)
         self.app.submit(
-            activity_label, lambda p: self.app.catalog.query(sql, p), done,
+            activity_label, work, done,
             activity=self.activity, finished=lambda: self._set_running(False),
         )
 
     def export(self):
-        if self.last_query and self.app.export(
-            self.last_query, (), self.status, parent=self.window, activity=self.activity,
+        def done(result):
+            if not self.window.winfo_exists():
+                return
+            count = result
+            if isinstance(result, MissingScan):
+                count = result.matches
+                self.notice.set(result.notice())
+            rows = "row" if count == 1 else "rows"
+            self.status.set(f"Exported {count:,} {rows}")
+
+        if self.export_action and self.app.export_to_file(
+            self.export_action, done, parent=self.window, activity=self.activity,
             finished=lambda: self._set_running(False),
         ):
             self._set_running(True)
@@ -2421,7 +2532,13 @@ class App:
             done, activity=activity,
         )
 
-    def export(self, sql, params, status, parent=None, *, activity=None, finished=None):
+    def export(self, sql, params, status, parent=None, *, activity=None):
+        return self.export_to_file(
+            lambda path, p: self.catalog.export(sql, params, path, p),
+            lambda count: status.set(f"Exported {count:,} rows"), parent=parent, activity=activity,
+        )
+
+    def export_to_file(self, write, done, *, parent=None, activity=None, finished=None):
         if self.busy:
             return False
         path = filedialog.asksaveasfilename(
@@ -2430,9 +2547,7 @@ class App:
         if not path:
             return False
         self.submit(
-            "Exporting CSV", lambda p: self.catalog.export(sql, params, path, p),
-            lambda count: status.set(f"Exported {count:,} rows"),
-            activity=activity, finished=finished,
+            "Exporting CSV", lambda p: write(path, p), done, activity=activity, finished=finished
         )
         return True
 
